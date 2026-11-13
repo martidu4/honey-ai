@@ -30,23 +30,20 @@ fi
 # Clear existing rules in the logging chain
 iptables -F HONEYAI-PORTSCAN
 iptables -A HONEYAI-PORTSCAN -j LOG --log-prefix "PORTSCAN: " --log-level 4
-iptables -A HONEYAI-PORTSCAN -j DROP # Drop scanning packets on unused ports if they shouldn't reach the host
+iptables -A HONEYAI-PORTSCAN -j RETURN # Log only: never change what the host accepts
 
-# Direct SYN packets on targeted ports to our logging chain
-# Note: We check if the rule already exists to keep script idempotent
-iptables -F INPUT # CAUTION: Doing a full flush on INPUT might cut off connections if done blindly, 
-                  # but we only target custom rules if we use a sub-chain.
-                  # Let's use a sub-chain instead of flushing the INPUT chain directly!
-
-if ! iptables -L HONEYAI-INPUT &>/dev/null; then
+# Direct SYN packets on targeted ports to our logging chain.
+# NEVER flush INPUT: it holds rules owned by other tools (CrowdSec, tailscale,
+# graduated blocks) and the policy is ACCEPT, so a flush would open the host.
+# We only create and flush OUR OWN sub-chain, and link it from INPUT once.
+if ! iptables -L HONEYAI-INPUT -n &>/dev/null; then
     iptables -N HONEYAI-INPUT
-    # Insert at the top of INPUT chain
-    iptables -I INPUT 1 -j HONEYAI-INPUT
 fi
-
 iptables -F HONEYAI-INPUT
 # Log SYN scans on designated ports. Adjust ports if needed.
 iptables -A HONEYAI-INPUT -p tcp -m multiport --dports "$PORTS_TO_LOG" --syn -j HONEYAI-PORTSCAN
+# Link the sub-chain from INPUT only if it is not already there (idempotent)
+iptables -C INPUT -j HONEYAI-INPUT 2>/dev/null || iptables -I INPUT 1 -j HONEYAI-INPUT
 
 # 2. Setup Egress Firewall rules for HoneyAI in DOCKER-USER chain
 echo "[+] Configuring egress firewall rules for HoneyAI ($HONEYAI_IP)..."
@@ -94,7 +91,7 @@ else
     echo "[*] Egress rule link already exists in DOCKER-USER."
 fi
 
-# 3. Adjust syslog permissions on Host
+# 3. Check syslog permissions on Host (read-only check, nothing is changed)
 echo "[+] Checking syslog log file permissions..."
 # Check where kernel/syslog writes (Debian uses /var/log/syslog, RedHat uses /var/log/messages)
 SYSLOG_PATH="/var/log/syslog"
@@ -103,19 +100,17 @@ if [ ! -f "$SYSLOG_PATH" ]; then
 fi
 
 if [ -f "$SYSLOG_PATH" ]; then
-    echo "[+] Found syslog at: $SYSLOG_PATH. Adjusting permissions to 644..."
-    chmod 644 "$SYSLOG_PATH"
-    
-    # Configure rsyslog to create future log files with 644 permissions
-    RSYSLOG_GLOBAL="/etc/rsyslog.conf"
-    if [ -f "$RSYSLOG_GLOBAL" ]; then
-        if grep -q "\$FileCreateMode" "$RSYSLOG_GLOBAL"; then
-            echo "[*] \$FileCreateMode is already configured in $RSYSLOG_GLOBAL."
-        else
-            echo "[+] Injecting default file creation mode (0644) in $RSYSLOG_GLOBAL..."
-            echo -e "\n# HoneyAI: Allow reading logs from Docker container\n\$FileCreateMode 0644" >> "$RSYSLOG_GLOBAL"
-            systemctl restart rsyslog || true
-        fi
+    # The syslog stays root:adm 0640. The container reads it through
+    # group_add (adm GID of THIS host) in docker-compose.yml instead.
+    echo "[*] $SYSLOG_PATH mode: $(stat -c '%a %U:%G' "$SYSLOG_PATH")"
+    echo "[*] Host 'adm' GID (set it as ADM_GID in .env if it is not 4): $(getent group adm | cut -d: -f3)"
+    if [ "$(( 0$(stat -c '%a' "$SYSLOG_PATH") & 4 ))" -ne 0 ]; then
+        echo "WARNING: $SYSLOG_PATH is world-readable. If it was opened by an older version" >&2
+        echo "         of this script, restore it with: chmod 640 $SYSLOG_PATH" >&2
+    fi
+    if grep -q "HoneyAI: Allow reading logs" /etc/rsyslog.conf 2>/dev/null; then
+        echo "WARNING: /etc/rsyslog.conf still has the old '\$FileCreateMode 0644' line added by" >&2
+        echo "         an older version of this script. Remove it so new logs are not world-readable." >&2
     fi
 else
     echo "WARNING: Could not find standard syslog file. Make sure HoneyAI can read kernel logs." >&2
@@ -125,5 +120,5 @@ echo "==========================================================================
 echo "SUCCESS: Host iptables and egress rules configured!"
 echo "Honeypot IP: $HONEYAI_IP"
 echo "Blocked all outbound traffic from honeypot except: ESTABLISHED, DNS, HTTPS"
-echo "Ensure your docker-compose.yml maps: $SYSLOG_PATH:/var/log/syslog:ro"
+echo "Ensure your docker-compose.yml maps: $SYSLOG_PATH:/var/log/syslog:ro (container reads it via group_add: adm)"
 echo "=============================================================================="

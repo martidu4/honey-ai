@@ -54,6 +54,10 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
       - /run:rw,noexec,nosuid,size=64m
+    # Read the host /var/log/syslog (root:adm 0640) without making it world-readable.
+    # Value = GID of the host "adm" group (`getent group adm`, normally 4); override with ADM_GID in .env.
+    group_add:
+      - "${ADM_GID:-4}"
     pids_limit: 256
     mem_limit: 512m
     cpus: "1.0"

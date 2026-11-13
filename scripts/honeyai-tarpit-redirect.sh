@@ -38,8 +38,21 @@ for ip in $ips; do
         continue
     fi
 
-    # Skip localhost/loopback and link-local IPs
-    if [[ "$ip" =~ ^127\. ]] || [[ "$ip" =~ ^169\.254\. ]] || [ "$ip" = "0.0.0.0" ]; then
+    # Each octet must be 0-255
+    valid=1
+    IFS=. read -r o1 o2 o3 o4 <<< "$ip"
+    for o in "$o1" "$o2" "$o3" "$o4"; do
+        if (( 10#$o > 255 )); then valid=0; fi
+    done
+    [ "$valid" -eq 1 ] || continue
+
+    # Skip loopback, link-local, private, CGNAT/tailscale and unspecified/multicast ranges.
+    # The IP comes from logged traffic (can be spoofed via X-Forwarded-For), so never
+    # let it redirect our own LAN, gateway or VPN peers.
+    if [[ "$ip" =~ ^127\. ]] || [[ "$ip" =~ ^169\.254\. ]] || [[ "$ip" =~ ^10\. ]] \
+        || [[ "$ip" =~ ^192\.168\. ]] || [[ "$ip" =~ ^172\.(1[6-9]|2[0-9]|3[01])\. ]] \
+        || [[ "$ip" =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\. ]] \
+        || [[ "$ip" =~ ^0\. ]] || (( 10#$o1 >= 224 )); then
         continue
     fi
 

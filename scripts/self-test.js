@@ -11,7 +11,7 @@
  * Defaults:
  *   host     = 127.0.0.1
  *   ssh-port = 2222
- *   http-port = 8080
+ *   http-port = 8081
  */
 
 'use strict';
@@ -22,7 +22,7 @@ const net  = require('net');
 
 const HOST      = process.argv[2] || '127.0.0.1';
 const SSH_PORT  = parseInt(process.argv[3] || '2222', 10);
-const HTTP_PORT = parseInt(process.argv[4] || '8080', 10);
+const HTTP_PORT = parseInt(process.argv[4] || '8081', 10);
 
 let passed = 0;
 let warned = 0;

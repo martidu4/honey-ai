@@ -32,6 +32,7 @@ COPY ai/ ./ai/
 COPY core/ ./core/
 COPY protocols/ ./protocols/
 COPY honeyfs/ ./honeyfs/
+COPY data/ssh-responses.json data/fake-filesystem.json data/http-cache.json ./data/
 COPY dashboard/ ./dashboard/
 COPY config.example.yaml ./
 

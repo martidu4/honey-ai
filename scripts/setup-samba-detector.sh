@@ -86,9 +86,10 @@ EOF
 # 5. Create audit log and set permissions
 echo "[+] Creating log file and fixing permissions..."
 touch "$AUDIT_LOG"
-# Allow others to read so HoneyAI docker container user can parse it
-chmod 644 "$AUDIT_LOG"
-chmod 755 /var/log/samba
+# root:adm 0640. The HoneyAI container reads it through group_add (adm GID of
+# this host) in docker-compose.yml, so no world-readable permissions are needed.
+chown root:adm "$AUDIT_LOG"
+chmod 640 "$AUDIT_LOG"
 
 # Configure logrotate for the audit log
 LOGROTATE_CONF="/etc/logrotate.d/samba-audit"
@@ -102,7 +103,7 @@ $AUDIT_LOG {
     compress
     delaycompress
     notifempty
-    create 0644 root root
+    create 0640 root adm
     sharedscripts
     postrotate
         /usr/lib/rsyslog/rsyslog-rotate || systemctl kill -s HUP rsyslog.service
