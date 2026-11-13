@@ -12,7 +12,7 @@ ai:
   model: "qwen2.5:0.5b"       # Lightweight default. Use qwen2.5:1.5b or qwen3:4b for richer responses
   timeout: 60000               # ms - LLMs can be slow
   temperature: 0.9
-  keep_alive: "10s"            # How long Ollama keeps the model loaded (e.g. "10s", "5m"). Use "0s" to unload immediately.
+  keep_alive: "2h"             # How long Ollama keeps the model loaded (e.g. "10s", "5m", "2h"). Use "0s" to unload immediately.
 
 # ─── Protocols ────────────────────────────────────────────────────────────────
 protocols:
@@ -24,7 +24,9 @@ protocols:
   ssh:
     enabled: true
     port: 2222
-    banner: "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6"
+    # Software version in the SSH identification string. Note: no pre-login banner
+    # is sent on purpose, a real OpenSSH does not send one and it would give the honeypot away.
+    ident: "OpenSSH_9.2p1 Debian-2+deb12u3"
     fake_hostname: "prod-server-01"
     tarpit: false              # Set true to switch to infinite-banner tarpit mode
     tarpit_ports: [222, 2200, 8022]
@@ -75,15 +77,15 @@ protocols:
 
   httpproxy:
     enabled: false
-    port: 8080
+    port: 8080              # Docker image exposes 8180 (host :3128/:8080 redirect to it)
 
   mssql:
     enabled: false
-    port: 1433
+    port: 1433              # docker-compose.yml publishes 1433 -> 14330: set 14330 here when using it
 
   snmp:
     enabled: false
-    port: 161
+    port: 161               # docker-compose.yml publishes 161/udp -> 16100: set 16100 here when using it
 
   mcp:
     enabled: true

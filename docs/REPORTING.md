@@ -104,7 +104,7 @@ Every reported attack sends a real-time Telegram alert:
 
 ```
 🍯 HoneyAI Attack
-`1.2.3.4` → SSH port 2226
+`1.2.3.4` → SSH port 2222
 ```
 
 Configured via `.env`:

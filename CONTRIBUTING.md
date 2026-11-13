@@ -15,7 +15,7 @@ Thanks for your interest in contributing! HoneyAI is an open-source project and 
 
 ```bash
 pnpm run dev    # Start with --watch (auto-restart on changes)
-pnpm test       # Run the test suite (requires Ollama running)
+pnpm test       # Run the test suite (uses a mock LLM if Ollama is unreachable)
 ```
 
 ## What Can I Contribute?

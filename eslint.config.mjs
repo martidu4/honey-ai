@@ -2,7 +2,7 @@ import js from '@eslint/js';
 
 export default [
     {
-        ignores: ['node_modules/**', 'logs/**', 'honeyfs/**', 'eslint.config.mjs']
+        ignores: ['node_modules/**', 'logs/**', 'honeyfs/**', 'blog/**', 'eslint.config.mjs']
     },
     js.configs.recommended,
     {

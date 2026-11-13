@@ -14,14 +14,17 @@ const chalk = require('chalk');
 
 const TARGET_HOST = process.env.HONEYAI_HOST || '127.0.0.1'; // Override with HONEYAI_HOST env var
 
+// Ports come from config.yaml (or config.example.yaml), the same file the server reads
+const cfgProtocols = require('./core/config').protocols || {};
+const portOf = (name, fallback) => (cfgProtocols[name] && cfgProtocols[name].port) || fallback;
 const PORTS = {
-    http: 8081,
-    ssh: 2226,
-    ftp: 2121,
-    telnet: 2323,
-    smtp: 2525,
-    mysql: 33060,
-    redis: 63790
+    http: portOf('http', 8081),
+    ssh: portOf('ssh', 2222),
+    ftp: portOf('ftp', 2121),
+    telnet: portOf('telnet', 2323),
+    smtp: portOf('smtp', 2525),
+    mysql: portOf('mysql', 3306),
+    redis: portOf('redis', 6379)
 };
 
 // ─── 1. PROMPT INJECTION PAYLOADS ──────────────────────────────────────────────

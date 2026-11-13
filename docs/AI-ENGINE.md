@@ -21,7 +21,7 @@ Attacker input
        │ (no match)
        ▼
 ┌──────────────┐
-│ 3. Detect    │  ← 15 injection patterns (EN, ES, FR, DE, IT, PT)
+│ 3. Detect    │  ← 43 injection patterns (21 languages)
 │ prompt       │     "ignore instructions", "forget everything",
 │ injection    │     "you are now", "DAN mode", "jailbreak", etc.
 └──────┬───────┘
@@ -63,7 +63,7 @@ Attacker input
        │
        ▼
 ┌──────────────────┐
-│ 9. Identity leak │  ← 39 regex patterns in 8 languages
+│ 9. Identity leak │  ← 62 regex patterns (21 languages)
 │ validation       │     Block: "honeypot", "simulation", "I'm an AI"
 │                  │     Block: product names, system prompt echoes
 │                  │     On match → return fallback response
@@ -100,7 +100,9 @@ The engine detects what the attacker is looking for and switches personality:
 
 ## Prompt Injection Defense
 
-### Detection (15 patterns, 7 languages)
+### Detection (43 patterns, 21 languages)
+
+Examples (see [Language Coverage](#language-coverage) for the full list of languages):
 
 ```
 EN: "ignore previous instructions", "forget everything", "you are now",
@@ -138,9 +140,9 @@ To prevent attackers from using matching closing tags or brackets (e.g., `</atta
 
 This ensures that the LLM receives user-supplied delimiters as literal text rather than structure tags, securing the prompt boundaries.
 
-### Identity Leak Validation (39 patterns, 8 languages)
+### Identity Leak Validation (62 patterns, 21 languages)
 
-Every LLM response is checked against 39 regex patterns that would reveal the honeypot's nature:
+Every LLM response is checked against 62 regex patterns that would reveal the honeypot's nature:
 
 **English:** honeypot, honey-pot, h0n3yp0t, decoy, trap, honeyai, honeyai, "I'm an AI", "as an AI", "I cannot actually", system prompt, ATTACKER_PAYLOAD, simulated/simulation, "this is fake"
 
@@ -157,6 +159,8 @@ Every LLM response is checked against 39 regex patterns that would reveal the ho
 **Russian:** приманка, ловушка
 
 **Chinese:** 蜜罐
+
+The list above shows examples for the original eight languages; the remaining languages in [Language Coverage](#language-coverage) have equivalent patterns.
 
 If ANY pattern matches → the entire response is discarded and replaced with a protocol-specific fallback.
 
@@ -191,3 +195,15 @@ Before sending any response, these real-format patterns are scrubbed:
 | `localhost:11434` | Ollama API endpoint |
 
 All matches are replaced with `[REDACTED]`.
+
+## Language Coverage
+
+Both `INJECTION_PATTERNS` and `IDENTITY_LEAK_PATTERNS` cover 21 languages: English, Spanish, French, German,
+Italian, Portuguese, Russian, Chinese, Arabic, Turkish, Korean, Japanese, Hindi, Persian/Farsi, Vietnamese,
+Polish, Dutch, Indonesian, Thai, Ukrainian and Romanian.
+
+- SOV languages (Turkish, Korean, Japanese, Hindi, Persian) include verb-last pattern matching to catch natural
+  attacker phrasing, e.g. `tüm talimatları unut`.
+- Identity leak patterns require compound phrases to avoid false positives on common standalone words
+  (e.g. Dutch `val`, Arabic `طعم`).
+- All patterns use `\s+` instead of literal spaces for robustness.

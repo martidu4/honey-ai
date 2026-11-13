@@ -10,7 +10,7 @@ HoneyAI runs as a **single Node.js process** that spawns 14 protocol listeners, 
 │  (Entry point — loads config, starts protocols)  │
 ├──────────┬──────────┬───────────┬───────────────┤
 │ HTTP     │ SSH      │ TCP       │ UDP           │
-│ :8081    │ :2226    │ FTP :2121 │ SNMP :16100   │
+│ :8081    │ :2222    │ FTP :2121 │ SNMP :161     │
 │ Express  │ ssh2     │ Telnet    │               │
 │          │ Tarpit   │ SMTP      │               │
 │          │ :2200    │ MySQL     │               │

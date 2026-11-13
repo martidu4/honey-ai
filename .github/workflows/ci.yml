@@ -13,7 +13,7 @@ jobs:
 
     strategy:
       matrix:
-        node-version: [18, 20, 22]
+        node-version: [20, 22, 24]
 
     steps:
       - uses: actions/checkout@v4
@@ -28,6 +28,15 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm run lint
+
+      - name: Run test suite (mock LLM)
+        # test-qa.js falls back to a mocked LLM when Ollama is unreachable
+        env:
+          MOCK_OLLAMA: 'true'
+        run: pnpm test
 
       - name: Verify server starts
         run: |
@@ -49,7 +58,11 @@ jobs:
 
       - name: Verify setup wizard loads
         run: |
-          echo "" | timeout 3 node setup.js 2>&1 | grep -q "Setup Wizard" && echo "✅ Setup wizard OK" || echo "⚠️ Setup wizard check skipped"
+          # timeout exits non-zero when it kills the wizard waiting on input, so only the output decides
+          echo "" | timeout 3 node setup.js > wizard.log 2>&1 || true
+          cat wizard.log
+          grep -q "Setup Wizard" wizard.log
+          echo "✅ Setup wizard OK"
 
   docker:
     name: Docker Build
@@ -65,5 +78,7 @@ jobs:
           docker run -d --name honeyai-test -e OLLAMA_URL=http://localhost:11434 honeyai:test
           sleep 3
           docker logs honeyai-test 2>&1 | tee docker.log
-          grep -q "HTTP honeypot listening" docker.log && echo "✅ Docker OK"
           docker stop honeyai-test
+          # the grep is the last command, so its result decides the step
+          grep -q "HTTP honeypot listening" docker.log
+          echo "✅ Docker OK"

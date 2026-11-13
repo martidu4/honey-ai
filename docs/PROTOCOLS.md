@@ -4,23 +4,29 @@ HoneyAI simulates 14 network protocols. Each handler speaks the real wire protoc
 
 ## Protocol Matrix
 
-| Protocol | Port | Transport | Handler | AI? | Static Responses? |
-|----------|------|-----------|---------|-----|-------------------|
-| HTTP/HTTPS | 8081 | TCP | `http.js` (Express) | ✅ | ✅ (.env, wp-config, robots.txt) |
-| Model Context Protocol (MCP) | 8000 | TCP | `mcp.js` (Express) | ❌ | ✅ (JSON-RPC tools list & call) |
-| SSH | 2226 | TCP | `ssh.js` (ssh2) | ✅ | ✅ (honeyfs file reads) |
-| SSH Tarpit | 2200 | TCP | `ssh.js` | ❌ | ✅ (infinite banner drip) |
-| FTP | 2121 | TCP | `tcp.js` | ✅ | ✅ (USER/PASS/LIST/QUIT) |
-| Telnet | 2323 | TCP | `tcp.js` | ✅ | ✅ (Cisco show commands) |
-| SMTP | 2525 | TCP | `tcp.js` | ✅ | ❌ |
-| MySQL | 33060 | TCP | `tcp.js` | ✅ | ✅ (handshake + rogue INFILE) |
-| Redis | 63790 | TCP | `tcp.js` | ✅ | ✅ (PING, KEYS, GET, INFO) |
-| Git | 9418 | TCP | `tcp.js` | ❌ | ✅ (infinite refs tarpit) |
-| VNC | 5900 | TCP | `tcp.js` | ❌ | ✅ (RFB 3.8 handshake) |
-| RDP | 3389 | TCP | `tcp.js` | ❌ | ✅ (X.224 + MCS handshake) |
-| MSSQL | 14330 | TCP | `mssql.js` | ❌ | ✅ (TDS prelogin + login) |
-| SNMP | 16100 | UDP | `snmp.js` | ❌ | ✅ (BER-encoded responses) |
-| HTTP Proxy | 8180 | TCP | `httpproxy.js` | ❌ | ✅ (fake Squid CONNECT) |
+| Protocol | Listen port (`config.example.yaml`) | Published by `docker-compose.yml` | Transport | Handler | AI? | Static Responses? |
+|----------|------|------|-----------|---------|-----|-------------------|
+| HTTP/HTTPS | 8081 | 80 | TCP | `http.js` (Express) | ✅ | ✅ (.env, wp-config, robots.txt) |
+| Model Context Protocol (MCP) | 8000 | 8000 | TCP | `mcp.js` (Express) | ❌ | ✅ (JSON-RPC tools list & call) |
+| SSH | 2222 | 22 and 2222 | TCP | `ssh.js` (ssh2) | ✅ | ✅ (honeyfs file reads) |
+| SSH Tarpit (optional) | 222, 2200, 8022 (`tarpit_ports`) | not published | TCP | `ssh.js` | ❌ | ✅ (infinite banner drip) |
+| FTP | 2121 | 21 | TCP | `tcp.js` | ✅ | ✅ (USER/PASS/LIST/QUIT) |
+| Telnet | 2323 | 23 | TCP | `tcp.js` | ✅ | ✅ (Cisco show commands) |
+| SMTP | 2525 | 25 | TCP | `tcp.js` | ✅ | ❌ |
+| MySQL | 3306 | 3306 | TCP | `tcp.js` | ✅ | ✅ (handshake + rogue INFILE) |
+| Redis | 6379 | 6379 | TCP | `tcp.js` | ✅ | ✅ (PING, KEYS, GET, INFO) |
+| Git | 9418 | 9418 | TCP | `tcp.js` | ❌ | ✅ (infinite refs tarpit) |
+| VNC | 5900 | 5900 | TCP | `tcp.js` | ❌ | ✅ (RFB 3.8 handshake) |
+| RDP | 3389 | 3389 | TCP | `tcp.js` | ❌ | ✅ (X.224 + MCS handshake) |
+| MSSQL | 1433 (14330 in Docker) | 1433 | TCP | `mssql.js` | ❌ | ✅ (TDS prelogin + login) |
+| SNMP | 161 (16100 in Docker) | 161/udp | UDP | `snmp.js` | ❌ | ✅ (BER-encoded responses) |
+| HTTP Proxy | 8080 (8180 in Docker) | not published | TCP | `httpproxy.js` | ❌ | ✅ (fake Squid CONNECT) |
+
+MSSQL, SNMP and HTTP Proxy are disabled by default. Ports below 1024 need root or a redirect, so the
+Docker setup listens on a high port inside the container (`14330`, `16100`, `8180`): set the same value
+in `config.yaml` when you publish them (`1433:14330`, `161:16100/udp`), and `reporting.port_map` reports the
+public port. Without Docker, redirect the standard port to the listen port with iptables (see
+[DEPLOYMENT.md](DEPLOYMENT.md)).
 
 ## Passive Detectors
 

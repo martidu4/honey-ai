@@ -5,7 +5,7 @@
 ```bash
 git clone https://github.com/martidu4/honey-ai.git
 cd honey-ai
-cp .env.example .env       # Edit with your API keys
+# Create .env with your API keys (see "Step 2" below for the variables)
 docker compose up -d
 ```
 
@@ -15,7 +15,7 @@ docker compose up -d
 git clone https://github.com/martidu4/honey-ai.git
 cd honey-ai
 pnpm install
-cp .env.example .env       # Edit with your API keys
+# Create .env with your API keys (see "Step 2" below for the variables)
 node server.js
 ```
 
@@ -29,14 +29,14 @@ node server.js
 
 - Raspberry Pi 5 (4GB+ RAM recommended)
 - Raspberry Pi OS (Debian 12 Bookworm)
-- Node.js 18+ (via NodeSource)
+- Node.js 20+ (via NodeSource)
 - Ollama installed locally (for AI responses)
 
 ### Step 1: Install Dependencies
 
 ```bash
-# Node.js 18
-curl -fsSL https://deb.nodesource.com/setup_18.x | sudo bash -
+# Node.js 22
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo bash -
 sudo apt-get install -y nodejs
 
 # pnpm
@@ -51,10 +51,11 @@ ollama pull qwen3:1.7b   # or any model you prefer
 ### Step 2: Clone and Configure
 
 ```bash
-cd /home/pi
-git clone https://github.com/martidu4/honey-ai.git
-cd honey-ai
+# Bare metal: the repo goes to /opt/honey-ai (see Step 4 for the systemd service)
+sudo git clone https://github.com/martidu4/honey-ai.git /opt/honey-ai
+cd /opt/honey-ai
 pnpm install
+cp config.example.yaml config.yaml
 ```
 
 Create `.env`:
@@ -79,8 +80,8 @@ TELEGRAM_CHAT_ID=your_chat_id
 HoneyAI listens on high ports (non-privileged). To receive traffic on standard ports, use iptables to redirect:
 
 ```bash
-# SSH (real SSH on a non-standard port, honeypot SSH on 2226)
-sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 22 -j REDIRECT --to-port 2226
+# SSH (real SSH on a non-standard port, honeypot SSH on 2222)
+sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 22 -j REDIRECT --to-port 2222
 
 # FTP
 sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 21 -j REDIRECT --to-port 2121
@@ -97,25 +98,16 @@ sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 23 -j REDIRECT --to-po
 # SMTP
 sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 25 -j REDIRECT --to-port 2525
 
-# MySQL
-sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 3306 -j REDIRECT --to-port 33060
+# MySQL (3306), Redis (6379), Git (9418), VNC (5900) and RDP (3389) listen on
+# their standard ports (all above 1024, no root needed): no redirect required.
 
-# Redis
-sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 6379 -j REDIRECT --to-port 63790
-
-# Git
-sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 9418 -j REDIRECT --to-port 9418
-
-# VNC
-sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 5900 -j REDIRECT --to-port 5900
-
-# MSSQL
+# MSSQL (set protocols.mssql.port: 14330 in config.yaml)
 sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 1433 -j REDIRECT --to-port 14330
 
-# SNMP
+# SNMP (set protocols.snmp.port: 16100 in config.yaml)
 sudo iptables -t nat -A PREROUTING -i eth0 -p udp --dport 161 -j REDIRECT --to-port 16100
 
-# HTTP Proxy
+# HTTP Proxy (set protocols.httpproxy.port: 8180 in config.yaml)
 sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 8080 -j REDIRECT --to-port 8180
 
 # Persist rules across reboots
@@ -125,34 +117,18 @@ sudo netfilter-persistent save
 
 ### Step 4: Run as Service (systemd)
 
-Create `/etc/systemd/system/honeyai.service`:
-
-```ini
-[Unit]
-Description=HoneyAI Honeypot
-After=network.target ollama.service
-Wants=ollama.service
-
-[Service]
-Type=simple
-User=pi
-WorkingDirectory=/home/pi/honey-ai
-ExecStart=/usr/bin/node server.js
-Restart=always
-RestartSec=10
-StandardOutput=append:/home/pi/honey-ai/logs/honeyai.log
-StandardError=append:/home/pi/honey-ai/logs/honeyai.log
-Environment=NODE_ENV=production
-
-[Install]
-WantedBy=multi-user.target
-```
+The repository ships `honey-ai.service` (dedicated `honeyai` user, code in `/opt/honey-ai`, sandboxed filesystem):
 
 ```bash
+sudo useradd -r -s /usr/sbin/nologin honeyai
+sudo git clone https://github.com/martidu4/honey-ai.git /opt/honey-ai
+sudo chown -R honeyai:honeyai /opt/honey-ai
+cd /opt/honey-ai && sudo -u honeyai pnpm install
+sudo cp honey-ai.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable honeyai
-sudo systemctl start honeyai
-sudo systemctl status honeyai
+sudo systemctl enable --now honey-ai
+sudo systemctl status honey-ai
+sudo journalctl -u honey-ai -f
 ```
 
 ### Step 5: Caddy Reverse Proxy (Optional, for HTTPS)
@@ -218,7 +194,7 @@ This script:
 - Installs Samba and configuration tools if missing.
 - Sets up a bait share `[CorporateFiles]` pointing to `/srv/samba/share_docs` (contains fake credentials and readme).
 - Configures VFS logging via `vfs_full_audit` to output log entries to `/var/log/samba/full_audit.log`.
-- Configures log rotation and sets appropriate read permissions so the HoneyAI container can tail the log.
+- Configures log rotation and keeps the audit log `root:adm 0640` (the container reads it through the `adm` group, see below).
 
 ### 2. Portscan Logs & Egress Firewall
 Run the setup script on the host to monitor port scans and restrict honeypot outbound access:
@@ -228,7 +204,8 @@ sudo ./scripts/setup-iptables-portscan.sh
 This script:
 - Sets up custom `iptables` rules in the host `INPUT` chain to log TCP SYN packets targeting bait ports (SSH, FTP, MySQL, Samba, etc.) with the `PORTSCAN:` prefix to `/var/log/syslog`.
 - Sets up egress rules in the `DOCKER-USER` chain. This locks down outbound traffic from the honeypot container (`172.30.50.10`), allowing only replies (ESTABLISHED), DNS queries (port 53), and HTTPS (port 443) for reporting and notifications.
-- Configures host rsyslog permissions to allow the HoneyAI container to read `/var/log/syslog`.
+- Does **not** change the permissions of `/var/log/syslog` (it stays `root:adm 0640`). The container reads it through `group_add` in `docker-compose.yml`, which uses the GID of the host `adm` group (normally `4`; check with `getent group adm` and set `ADM_GID` in `.env` if it differs). If an older version of this script made the file world-readable, restore it with `sudo chmod 640 /var/log/syslog`.
+- Never flushes the `INPUT` chain: it only manages its own `HONEYAI-INPUT`, `HONEYAI-PORTSCAN` and `HONEYAI-EGRESS` chains, so it is safe to re-run.
 
 ---
 
@@ -245,10 +222,10 @@ curl http://localhost:8081/health
 
 ```bash
 # Real-time events
-tail -f logs/events.jsonl | jq
+tail -f logs/events.json | jq
 
 # Application log
-tail -f logs/honeyai.log
+tail -f logs/honeyai.log   # or: sudo journalctl -u honey-ai -f
 ```
 
 ### Dashboard

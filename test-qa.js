@@ -886,10 +886,13 @@ async function runSuite() {
             originalLogEvent(evt);
         };
 
-        const mockPortscanLine = 'Jun 12 13:56:02 host kernel: [ 1234.56] PORTSCAN: IN=eth0 OUT= MAC=00:11 SRC=192.168.1.100 DST=10.0.0.1 LEN=60 PROTO=TCP SPT=54321 DPT=8080 SYN';
-        portscan.parsePortscanLine(mockPortscanLine);
+        // A scan is only registered from the 5th distinct port of the same IP (spoofed single SYNs are ignored)
+        const portscanLine = (dpt) => `Jun 12 13:56:02 host kernel: [ 1234.56] PORTSCAN: IN=eth0 OUT= MAC=00:11 SRC=192.168.1.100 DST=10.0.0.1 LEN=60 PROTO=TCP SPT=54321 DPT=${dpt} SYN`;
+        for (const dpt of [8076, 8077, 8078, 8079]) portscan.parsePortscanLine(portscanLine(dpt));
+        const portscanEarly = portscanEventLogged;
+        portscan.parsePortscanLine(portscanLine(8080));
 
-        if (portscanEventLogged && 
+        if (!portscanEarly && portscanEventLogged &&
             portscanEventLogged.ip === '192.168.1.100' && 
             portscanEventLogged.dst_port === 8080 && 
             portscanEventLogged.src_port === 54321 && 
@@ -897,7 +900,7 @@ async function runSuite() {
             console.log(chalk.green('  [Portscan Parse PASS] Successfully parsed iptables portscan log.'));
             passed++;
         } else {
-            console.log(chalk.red(`  [Portscan Parse FAIL] Incorrect or missing event. Got: ${JSON.stringify(portscanEventLogged)}`));
+            console.log(chalk.red(`  [Portscan Parse FAIL] Early: ${JSON.stringify(portscanEarly)} Got: ${JSON.stringify(portscanEventLogged)}`));
             failed++;
         }
 
