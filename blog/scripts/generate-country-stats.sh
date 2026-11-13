@@ -50,6 +50,11 @@ all_ips = set()
 ip_hits = Counter()
 ip_protocols = defaultdict(set)
 ip_days = defaultdict(set)
+# Published top-IP list: only direct, non-spoofable sources. Proxied events carry a visitor
+# IP forwarded by the blog, and SNMP/portscan sources can be forged, so they stay out of it.
+top_hits = Counter()
+top_protocols = defaultdict(set)
+top_days = defaultdict(set)
 
 for e in events:
     ip = e.get('ip', '')
@@ -65,6 +70,11 @@ for e in events:
     ip_protocols[ip].add(proto)
     if day:
         ip_days[ip].add(day)
+    if proto not in ('snmp', 'portscan') and e.get('via_proxy') is not True:
+        top_hits[ip] += 1
+        top_protocols[ip].add(proto)
+        if day:
+            top_days[ip].add(day)
 
 print(f"  Unique public IPs: {len(all_ips)}")
 
@@ -217,13 +227,13 @@ for e in events:
 
 # 5. Top repeat offenders (IPs that attack multiple days)
 repeat_offenders = []
-for ip, days in sorted(ip_days.items(), key=lambda x: len(x[1]), reverse=True)[:15]:
+for ip, days in sorted(top_days.items(), key=lambda x: len(x[1]), reverse=True)[:15]:
     geo = ip_geo.get(ip, {})
     repeat_offenders.append({
         'ip': ip,
         'days': len(days),
-        'total_hits': ip_hits[ip],
-        'protocols': list(ip_protocols[ip]),
+        'total_hits': top_hits[ip],
+        'protocols': list(top_protocols[ip]),
         'cc': geo.get('cc', '??'),
         'country': geo.get('country', '?'),
         'isp': geo.get('isp', ''),

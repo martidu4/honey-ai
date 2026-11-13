@@ -5,6 +5,7 @@
 
 const winston = require('winston');
 const fs      = require('fs');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const path    = require('path');
 const config  = require('./config');
 
@@ -76,10 +77,15 @@ eventsStream.on('error', (err) => {
     logger.error(`Events stream error: ${err.message}`);
 });
 
+// Set to true for the whole async chain of a trusted-proxy request: any module that
+// logs events for it (ai engine, downloader...) gets via_proxy without extra plumbing.
+const proxyContext = new AsyncLocalStorage();
+
 function logEvent(event) {
     // MED #10: Validate event keys against allowlist to prevent log injection
     const { sanitizeEventKeys } = require('./utils');
     const clean = sanitizeEventKeys(event);
+    if (proxyContext.getStore()) clean.via_proxy = true;
     const line = JSON.stringify({
         timestamp: new Date().toISOString(),
         ...clean
@@ -112,4 +118,4 @@ function sanitizeForLog(str) {
         .substring(0, 512);                          // length limit
 }
 
-module.exports = { logger, logEvent, sanitizeForLog };
+module.exports = { logger, logEvent, sanitizeForLog, proxyContext };

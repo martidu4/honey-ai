@@ -10,7 +10,7 @@ const crypto   = require('crypto');
 const nodePath = require('path');
 const express  = require('express');
 const config   = require('../core/config');
-const { logger, logEvent, sanitizeForLog } = require('../core/logger');
+const { logger, logEvent, sanitizeForLog, proxyContext } = require('../core/logger');
 const reporter = require('../core/reporter');
 const ai       = require('../ai/engine');
 const downloader = require('../core/downloader');
@@ -97,6 +97,11 @@ function start(customPort) {
     // Strict body size — no multi-MB payloads to the LLM
     app.use(express.text({ type: '*/*', limit: '8kb' }));
     app.use(express.json({ limit: '8kb' }));
+
+    // Trusted-proxy requests run inside proxyContext so every event they cause (ai, downloader...)
+    // is logged with via_proxy. Must stay AFTER the body parsers: before them the async
+    // context is lost in the stream callbacks.
+    app.use((req, res, next) => isTrustedProxy(req) ? proxyContext.run(true, next) : next());
 
     // Suppress Expect: 100-continue — Node.js handles it differently from Apache,
     // allowing timing-based fingerprinting of the server platform
@@ -217,7 +222,6 @@ function start(customPort) {
         }
         const method = req.method;
         // Proxied traffic is only logged (via_proxy); reporting is decided by the Vercel side
-        const logEv  = (e) => logEvent(viaProxy ? { ...e, via_proxy: true } : e);
         const report = (...a) => viaProxy ? Promise.resolve() : reporter.report(...a);
         const path   = req.url.substring(0, 256);   // Cap path length
         const cleanPath = path.split('?')[0].toLowerCase();
@@ -250,7 +254,7 @@ function start(customPort) {
         if (isLoopTrigger) {
             logger.warn(`Triggered HTTP Redirect Loop starting point: ${sanitizeForLog(path)}`, { protocol: 'http', ip });
 
-            logEv({
+            logEvent({
                 protocol: 'http',
                 ip,
                 method,
@@ -279,6 +283,8 @@ function start(customPort) {
             // Check if it's pointing to the fat backup zip at the end of the loop
             if (normPath.endsWith('.zip') || normPath.endsWith('.gz')) {
                 logger.warn(`HTTP Redirect Loop final exit triggered GZIP bomb: ${sanitizeForLog(path)}`, { protocol: 'http', ip });
+                // A third-party <img> would make the Pi upload ~5 MB per request; don't serve bombs to the proxy
+                if (viaProxy) return res.status(404).send('Not Found');
                 return traps.streamGzipBomb(res, 'critical-db-backup.sql.gz');
             }
             
@@ -288,7 +294,7 @@ function start(customPort) {
         // ── Hardcoded sensitive files interceptor (MED-01) ──────────────────
         if (normPath.includes('.env') || normPath.includes('wp-config.php') || normPath.includes('.git/config')) {
             logger.info(`HTTP request for sensitive path ${sanitizeForLog(path)} -> Serving static decoy`, { protocol: 'http', ip });
-            logEv({
+            logEvent({
                 protocol: 'http',
                 ip,
                 method,
@@ -320,7 +326,7 @@ function start(customPort) {
 
             logger.warn(`Triggered Web Maze: ${sanitizeForLog(path)}`, { protocol: 'http', ip });
 
-            logEv({
+            logEvent({
                 protocol: 'http',
                 ip,
                 method,
@@ -352,7 +358,7 @@ function start(customPort) {
             const filePath = nodePath.join(__dirname, `../honeyfs/etc/${fileName}`);
             if (fs.existsSync(filePath)) {
                 logger.info(`HTTP LFI request for /etc/${fileName} -> Serving canary file`, { protocol: 'http', ip });
-                logEv({
+                logEvent({
                     protocol: 'http',
                     ip,
                     method,
@@ -380,7 +386,7 @@ function start(customPort) {
             const filename = path.split('/').pop() || 'backup.sql.gz';
             logger.warn(`Triggered GZIP bomb: ${sanitizeForLog(path)}`, { protocol: 'http', ip });
 
-            logEv({
+            logEvent({
                 protocol: 'http',
                 ip,
                 method,
@@ -397,6 +403,8 @@ function start(customPort) {
                 categories: '21,14'
             }).catch(() => {});
 
+            // Same as above: no bombs for the trusted proxy
+            if (viaProxy) return res.status(404).send('Not Found');
             return traps.streamGzipBomb(res, filename);
         }
 
@@ -417,7 +425,7 @@ function start(customPort) {
         const cachedResponse = staticCache[path] || staticCache[normPath];
         if (cachedResponse) {
             logger.info("HTTP cache hit: " + path, { protocol: "http", ip });
-            logEv({ protocol: "http", ip, method, path, user_agent: ua, attack_type: attackType, response_bytes: cachedResponse.length, cache_hit: true });
+            logEvent({ protocol: "http", ip, method, path, user_agent: ua, attack_type: attackType, response_bytes: cachedResponse.length, cache_hit: true });
             report(ip, { protocol: "http", port: cfg.port, comment: "HTTP " + method + " " + path + " (" + attackType + ", cached). UA: " + ua.substring(0, 100), categories: "21,14" }).catch(function(){});
             res.setHeader("Content-Type", "text/html; charset=UTF-8");
             return res.status(200).send(cachedResponse);
@@ -426,7 +434,7 @@ function start(customPort) {
         // ── WordPress catch-all — skip Ollama for any wp-* path ─────────
         if (normPath.startsWith('/wp-') || normPath.startsWith('/wp/') || normPath.includes('/wp-content/') || normPath.includes('/wp-includes/') || normPath.includes('/wp-json/')) {
             logger.info("WP static fallback: " + path, { protocol: "http", ip });
-            logEv({ protocol: "http", ip, method, path, user_agent: ua, attack_type: attackType, response_bytes: 0, cache_hit: true });
+            logEvent({ protocol: "http", ip, method, path, user_agent: ua, attack_type: attackType, response_bytes: 0, cache_hit: true });
             report(ip, { protocol: "http", port: cfg.port, comment: "HTTP " + method + " " + path + " (wordpress, static). UA: " + ua.substring(0, 100), categories: "21,14" }).catch(function(){});
             res.setHeader("Content-Type", "text/html; charset=UTF-8");
             res.setHeader("Server", "Apache/2.4.57 (Debian)");
@@ -483,7 +491,7 @@ function start(customPort) {
         if (matchedScanner) {
             const scannerType = matchedScanner[0];
             logger.info(`Scanner static (${scannerType}): ${sanitizeForLog(path)}`, { protocol: 'http', ip });
-            logEv({ protocol: 'http', ip, method, path, user_agent: ua, attack_type: attackType, response_bytes: 0, cache_hit: true });
+            logEvent({ protocol: 'http', ip, method, path, user_agent: ua, attack_type: attackType, response_bytes: 0, cache_hit: true });
             report(ip, { protocol: 'http', port: cfg.port, comment: `HTTP ${method} ${path} (${scannerType}, static). UA: ${ua.substring(0, 100)}`, categories: '21,14' }).catch(() => {});
 
             res.setHeader('Server', 'Apache/2.4.57 (Debian)');
@@ -513,7 +521,7 @@ function start(customPort) {
         const isPromptInjection = ai.detectPromptInjection && ai.detectPromptInjection(combinedInput);
 
         // ── Log the event ──────────────────────────────────────────────────
-        logEv({
+        logEvent({
             protocol: 'http',
             ip,
             method,
