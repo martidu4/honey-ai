@@ -321,11 +321,20 @@ const MAX_CHANNELS_PER_CONN = 10;
 
 // Interactive input waiting behind a slow command (LLM, bomb). Excess is dropped, not buffered.
 const MAX_PENDING_INPUT_BYTES = 64 * 1024;
+// ...and in chunks: 1-byte packets cost far more per byte than their size suggests.
+const MAX_PENDING_INPUT_CHUNKS = 256;
+// A client that does not read our output must not make us queue it without bound.
+const MAX_STREAM_WRITABLE_BYTES = 256 * 1024;
+
+// Concurrent SSH connections per IP and idle cutoff (no data from the client).
+const MAX_SSH_CONC_PER_IP = 10;
+const SSH_IDLE_TIMEOUT_MS = 10 * 60_000;
+const sshConcByIP = new Map();
 
 // Per-session virtual FS caps, so `echo ... >> f` loops cannot grow memory without bound.
 // Only attacker-written entries count; the shared canary contents seeded at login do not.
 const MAX_VFS_FILE_CHARS  = 64 * 1024;
-const MAX_VFS_TOTAL_CHARS = 1024 * 1024;
+const MAX_VFS_TOTAL_CHARS = 256 * 1024;
 const MAX_VFS_ENTRIES     = 200;
 
 // SSH "gzip bomb" (random bytes on `cat *.gz`). Every byte is real upload from a Pi on a home
@@ -399,6 +408,43 @@ function startInteractiveSSH(cfg) {
             }
             return;
         }
+
+        const concKey = normalizeIP(ip);
+        const conc = sshConcByIP.get(concKey) || 0;
+        if (conc >= MAX_SSH_CONC_PER_IP) {
+            logger.warn(`SSH concurrent connection limit hit for ${ip}`, { protocol: 'ssh', ip });
+            if (client._sock && typeof client._sock.destroy === 'function') client._sock.destroy();
+            else client.destroy();
+            return;
+        }
+        sshConcByIP.set(concKey, conc + 1);
+        let concReleased = false;
+        const releaseConc = () => {
+            if (concReleased) return;
+            concReleased = true;
+            const n = (sshConcByIP.get(concKey) || 1) - 1;
+            if (n > 0) sshConcByIP.set(concKey, n); else sshConcByIP.delete(concKey);
+        };
+        client.on('close', releaseConc);
+        client.on('error', releaseConc);
+        if (client._sock) client._sock.on('close', releaseConc);
+
+        // Idle cutoff: reset on every byte received from the client.
+        let idleTimer = null;
+        const armIdle = () => {
+            clearTimeout(idleTimer);
+            idleTimer = setTimeout(() => {
+                if (client._sock && typeof client._sock.destroy === 'function') client._sock.destroy();
+                else client.destroy();
+            }, SSH_IDLE_TIMEOUT_MS);
+            idleTimer.unref();
+        };
+        armIdle();
+        if (client._sock) client._sock.on('data', armIdle);
+        const stopIdle = () => clearTimeout(idleTimer);
+        client.on('close', stopIdle);
+        client.on('error', stopIdle);
+        if (client._sock) client._sock.on('close', stopIdle);
 
         logger.info(`New connection`, { protocol: 'ssh', ip });
 
@@ -488,10 +534,12 @@ function startInteractiveSSH(cfg) {
                 };
 
                 const session = accept();
+                if (!session) { release(); return; }
                 session.on('close', release);
 
                 session.on('shell', (accept) => {
                     const stream = accept();
+                    if (!stream) return;
                     stream.on('close', release);
                     runFakeShell(stream, ip, cfg, sessionState).catch((err) => {
                         logger.error(`SSH shell error: ${err.message}`, { protocol: 'ssh', ip });
@@ -500,6 +548,7 @@ function startInteractiveSSH(cfg) {
 
                 session.on('exec', (accept, reject, info) => {
                     const stream = accept();
+                    if (!stream) return;
                     stream.on('close', release);
                     handleExecCommand(stream, info.command, ip, cfg, sessionState).catch((err) => {
                         logger.error(`SSH exec error: ${err.message}`, { protocol: 'ssh', ip });
@@ -1004,6 +1053,16 @@ async function runFakeShell(stream, ip, cfg, sessionState) {
 
     let buffer = '';
     let activeTarpit = null;
+    // Echo is batched into one write per flush; a client that does not read is cut off.
+    let echo = '';
+    const flushEcho = () => {
+        if (echo) {
+            const out = echo;
+            echo = '';
+            if (!isClosed()) stream.write(out);
+        }
+        if (stream.writableLength > MAX_STREAM_WRITABLE_BYTES) stream.destroy();
+    };
 
     async function handleData(data) {
         if (isClosed()) return;
@@ -1017,6 +1076,7 @@ async function runFakeShell(stream, ip, cfg, sessionState) {
                     activeTarpit();
                     activeTarpit = null;
                 }
+                flushEcho();
                 stream.write('^C\r\n');
                 buffer = '';
                 printPrompt();
@@ -1031,14 +1091,15 @@ async function runFakeShell(stream, ip, cfg, sessionState) {
             if (char === '\x7f' || char === '\b') {
                 if (buffer.length > 0) {
                     buffer = buffer.slice(0, -1);
-                    stream.write('\b \b');
+                    echo += '\b \b';
                 }
                 continue;
             }
 
-            stream.write(char);
+            echo += char;
 
             if (char === '\r' || char === '\n') {
+                flushEcho();
                 const cmd = buffer.trim();
                 buffer = '';
                 stream.write('\r\n');
@@ -1088,12 +1149,14 @@ async function runFakeShell(stream, ip, cfg, sessionState) {
             } else {
                 buffer += char;
                 if (buffer.length > 4096) {
+                    flushEcho();
                     stream.write('\r\nCommand too long.\r\n');
                     buffer = '';
                     printPrompt();
                 }
             }
         }
+        flushEcho();
     }
 
     // Chunks are processed strictly one after another: a command awaiting the LLM
@@ -1101,11 +1164,15 @@ async function runFakeShell(stream, ip, cfg, sessionState) {
     // Returning the chain lets callers await the processing of a chunk.
     let chain = Promise.resolve();
     let pendingBytes = 0;
+    let pendingChunks = 0;
     stream.on('data', (data) => {
+        if (pendingChunks >= MAX_PENDING_INPUT_CHUNKS) { stream.destroy(); return chain; }
         if (pendingBytes + data.length > MAX_PENDING_INPUT_BYTES) return chain; // drop excess input
         pendingBytes += data.length;
+        pendingChunks++;
         chain = chain.then(() => {
             pendingBytes -= data.length;
+            pendingChunks--;
             return handleData(data);
         }).catch((err) => {
             logger.error(`SSH shell error: ${err.message}`, { protocol: 'ssh', ip });

@@ -116,12 +116,13 @@ function parseSambaLine(line) {
 
     const parts = payload.split('|');
     if (parts.length >= 7) {
-        const [user, ip, machine, share, op, status, ...rest] = parts;
+        // Prefix is %I|%u|%m|%S (setup-samba-detector.sh): the IP comes first and is written by
+        // Samba, so a `|` in the attacker-chosen username can no longer shift it.
+        const [ip, user, machine, share, op, status, ...rest] = parts;
         const file = rest.join('|').trim();
-
-        if (net.isIP(ip)) {
+        const cleanIp = ip.trim();
+        if (net.isIP(cleanIp)) {
             const cleanUser = user.trim();
-            const cleanIp = ip.trim();
             const cleanMachine = machine.trim();
             const cleanShare = share.trim();
             const cleanOp = op.trim();

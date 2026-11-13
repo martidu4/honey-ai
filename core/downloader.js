@@ -192,6 +192,8 @@ function isPrivateIP(ipAddress) {
         if (blocks[0] === 0x64 && blocks[1] === 0xff9b && blocks.slice(2, 6).every(b => b === 0)) {
             return isPrivateIP(embeddedV4(blocks[6], blocks[7]));
         }
+        // 64:ff9b:1::/48 (local-use NAT64, RFC 8215): no public meaning, block outright.
+        if (blocks[0] === 0x64 && blocks[1] === 0xff9b && blocks[2] === 1) return true;
         if (blocks[0] === 0x2002) {
             return isPrivateIP(embeddedV4(blocks[1], blocks[2]));
         }
@@ -210,6 +212,15 @@ function ssrfSafeLookup(hostname, options, callback) {
 
     dns.lookup(hostname, options, (err, address, family) => {
         if (err) return callback(err);
+
+        // Node >= 20 (autoSelectFamily) asks for `all: true` and expects an array back:
+        // every returned address must be public.
+        if (Array.isArray(address)) {
+            if (address.length === 0 || address.some((a) => isPrivateIP(a.address))) {
+                return callback(new Error('DNS lookup resolved to a private/local IP address (SSRF blocked)'));
+            }
+            return callback(null, address);
+        }
 
         if (isPrivateIP(address)) {
             return callback(new Error('DNS lookup resolved to a private/local IP address (SSRF blocked)'));

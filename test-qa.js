@@ -845,7 +845,7 @@ async function runSuite() {
         };
 
         // Simulated line: syslog prefix + user|ip|machine|share|op|status|path
-        const mockSambaLine = 'Jun 12 13:56:02 host smbd_audit: guest|192.168.1.100|my_pc|public_share|open|ok|folder/file.txt';
+        const mockSambaLine = 'Jun 12 13:56:02 host smbd_audit: 192.168.1.100|guest|my_pc|public_share|open|ok|folder/file.txt';
         samba.parseSambaLine(mockSambaLine);
 
         if (sambaEventLogged && 
@@ -862,7 +862,7 @@ async function runSuite() {
 
         // Test Samba parser with a direct line (no syslog prefix)
         sambaEventLogged = false;
-        const mockDirectSambaLine = 'admin|192.168.1.200|win_pc|admin_share|unlink|ok|secrets.txt';
+        const mockDirectSambaLine = '192.168.1.200|admin|win_pc|admin_share|unlink|ok|secrets.txt';
         samba.parseSambaLine(mockDirectSambaLine);
 
         if (sambaEventLogged && 

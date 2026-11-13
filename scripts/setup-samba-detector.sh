@@ -64,7 +64,7 @@ else
     guest ok = yes
     force user = nobody
     vfs objects = full_audit
-    full_audit:prefix = %u|%I|%m|%S
+    full_audit:prefix = %I|%u|%m|%S
     full_audit:success = connect disconnect open opendir read pread write pwrite unlink rmdir rename mkdir
     full_audit:failure = connect open opendir read pread write pwrite unlink rmdir rename mkdir
     full_audit:facility = local7

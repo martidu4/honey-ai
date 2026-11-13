@@ -18,6 +18,9 @@ let socket = null;
 const RATE_MAX = 10;
 const RATE_WINDOW_MS = 60000;
 const rate = new Map();
+const RATE_MAX_TRACKED = 10000;
+// Max varbinds echoed back: bounds build cost regardless of request size.
+const MAX_RESP_VARBINDS = 8;
 // Global cap on responses so the honeypot cannot be used to spray many spoofed victims.
 const GLOBAL_MAX = 120;
 let globalStart = 0;
@@ -33,6 +36,11 @@ function rateLimited(ip) {
     const now = Date.now();
     let e = rate.get(ip);
     if (!e || now - e.start > RATE_WINDOW_MS) {
+        if (!e && rate.size >= RATE_MAX_TRACKED) {
+            // Spoofed sources: drop expired entries, then the oldest one if still full.
+            for (const [k, v] of rate) if (now - v.start > RATE_WINDOW_MS) rate.delete(k);
+            if (rate.size >= RATE_MAX_TRACKED) rate.delete(rate.keys().next().value);
+        }
         e = { start: now, n: 0 };
         rate.set(ip, e);
     }
@@ -41,8 +49,11 @@ function rateLimited(ip) {
 }
 
 function responseWithin(parseResult, maxBytes) {
-    const list = parseResult.oidBytesList || [];
-    maxBytes = Math.min(3 * maxBytes, 512);
+    const list = (parseResult.oidBytesList || []).slice(0, MAX_RESP_VARBINDS);
+    // Reply <= 3x request and <= 512 B. Together with the per-IP (10/min) and global
+    // (GLOBAL_MAX/min) limits, a spoofed source can reflect at most ~60 KB/min: useless
+    // for DDoS, while a plain single-OID GET (sysDescr.0) still gets an answer.
+    maxBytes = Math.min(maxBytes, 512);
     // Full sysDescr first; a single-OID GET may only fit the short form (no build string).
     const shortDescr = `Linux ${hostProfile.hostname} ${hostProfile.kernel} x86_64`;
     for (const descr of [undefined, shortDescr]) {
@@ -248,8 +259,9 @@ function start(customPort) {
             const oidsStr = requests.length ? requests.join(', ') : 'none';
             loggerModule.logger.warn(`SNMP request from ${ip}: community="${community}" version=${version} OIDs=[${oidsStr}]`, { protocol: 'snmp', ip });
 
-            const respBuf = responseWithin(parseResult, msg.length);
-            if (respBuf && socket && !globalLimited()) {
+            // Check limits before building anything; a reply that does not fit is not sent.
+            const respBuf = (socket && !globalLimited()) ? responseWithin(parseResult, 3 * msg.length) : null;
+            if (respBuf) {
                 socket.send(respBuf, rinfo.port, rinfo.address, (err) => {
                     if (err) {
                         loggerModule.logger.error(`Failed to send SNMP response to ${ip}: ${err.message}`, { protocol: 'snmp', ip });

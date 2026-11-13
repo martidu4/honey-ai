@@ -173,7 +173,7 @@ Fake Squid 5.7 open proxy.
 A passive log detector that integrates with standard Samba installations using the VFS full audit module.
 
 - **Log Source:** Tails the Samba full audit log file (typically `/var/log/samba/full_audit.log` or similar).
-- **Log Parsing:** Extracts information from audit lines formatted by `vfs_full_audit` (e.g., `user|ip|machine|share|op|status|file`).
+- **Log Parsing:** Extracts information from audit lines formatted by `vfs_full_audit` (prefix `%I|%u|%m|%S`, i.e. `ip|user|machine|share|op|status|file`; IP first so a `|` in the username cannot shift it).
 - **Extracted Metadata:** 
   - Connecting User (e.g., `guest`, `admin`)
   - Attacker IP

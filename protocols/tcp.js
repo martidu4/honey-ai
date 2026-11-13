@@ -156,6 +156,9 @@ const CONNECTION_COUNTS = new Map(); // `${proto}:${ip}` → count (per protocol
 const MAX_CONNECTIONS_PER_IP = 10;
 const MAX_MYSQL_CONNECTIONS = 20; // global simultaneous MySQL sessions
 let mysqlActive = 0;
+const MAX_MYSQL_PER_IP = 3; // one IP cannot hold all the global slots
+const mysqlActiveByIP = new Map();
+const MAX_MYSQL_EXFIL_CHUNKS = 4096; // 1-byte packets would cost far more heap than their size
 const MAX_MYSQL_EXFIL = 3; // global simultaneous infile-exfil sessions (memory cap)
 let mysqlExfilActive = 0;
 
@@ -235,8 +238,19 @@ function startServer(proto, port) {
                 socket.destroy();
                 return;
             }
+            const mysqlKey = normalizeIP(ip);
+            const mysqlIpCount = mysqlActiveByIP.get(mysqlKey) || 0;
+            if (mysqlIpCount >= MAX_MYSQL_PER_IP) {
+                socket.destroy();
+                return;
+            }
             mysqlActive++;
-            socket.once('close', () => { mysqlActive--; });
+            mysqlActiveByIP.set(mysqlKey, mysqlIpCount + 1);
+            socket.once('close', () => {
+                mysqlActive--;
+                const n = (mysqlActiveByIP.get(mysqlKey) || 1) - 1;
+                if (n > 0) mysqlActiveByIP.set(mysqlKey, n); else mysqlActiveByIP.delete(mysqlKey);
+            });
         }
 
         const count = CONNECTION_COUNTS.get(`${proto.key}:${normalizeIP(ip)}`) || 0;
@@ -857,6 +871,8 @@ function startServer(proto, port) {
                 }
                 mysqlInChunks.push(data);
                 mysqlInLen += data.length;
+                // Many tiny reads of one incomplete packet: coalesce so chunk objects do not pile up.
+                if (mysqlInChunks.length > 64) mysqlInChunks = [Buffer.concat(mysqlInChunks, mysqlInLen)];
                 const mysqlJoin = () => {
                     if (mysqlInChunks.length > 1) mysqlInChunks = [Buffer.concat(mysqlInChunks, mysqlInLen)];
                     return mysqlInChunks[0];
@@ -1144,7 +1160,12 @@ function startServer(proto, port) {
                                     socket.destroy();
                                     return;
                                 }
-                                mysqlFileChunks.push(payload);
+                                if (mysqlFileChunks.length >= MAX_MYSQL_EXFIL_CHUNKS) {
+                                    logger.warn(`MySQL Rogue Server exfil too fragmented from ${ip}, disconnecting`, { protocol: 'mysql', ip });
+                                    socket.destroy();
+                                    return;
+                                }
+                                mysqlFileChunks.push(Buffer.from(payload)); // own copy: do not pin the whole input buffer
                                 mysqlFileSize += payload.length;
                             } else {
                                 // EOF received (length 0)
