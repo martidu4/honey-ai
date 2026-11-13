@@ -39,7 +39,7 @@ function start(customPort) {
             ip,
             port,
             method: req.method,
-            target: targetUrl,
+            target: cleanTarget(targetUrl),
             attack_type: 'http_proxy_hijack'
         });
 
@@ -63,6 +63,7 @@ function start(customPort) {
     server.on('connect', (req, socket, head) => {
         const ip = (socket.remoteAddress || '').replace(/^::ffff:/, '');
         const targetHost = req.url;
+        const safeTarget = cleanTarget(targetHost);
 
         loggerModule.logger.warn(`Proxy hijack attempt (HTTP CONNECT) from ${ip} targeting ${targetHost}`, { protocol: 'httpproxy', ip });
 
@@ -80,7 +81,7 @@ function start(customPort) {
             ip,
             port,
             method: 'CONNECT',
-            target: targetHost,
+            target: safeTarget,
             attack_type: 'http_proxy_connect'
         });
 
@@ -115,8 +116,13 @@ function stop() {
     }
 }
 
+// Target ends up in stats/blog: cap length and drop markup/whitespace characters
+function cleanTarget(t) {
+    return String(t || '').substring(0, 200).replace(/[^A-Za-z0-9_.:/?&=%@~+#,;!$()-]/g, '_');
+}
+
 function getSquidErrorPage(target) {
-    const safeTarget = (target || '').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const safeTarget = String(target || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     return `<!DOCTYPE html>
 <html><head>
 <meta http-equiv="Content-Type" content="text/html; charset=utf-8">

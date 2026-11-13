@@ -77,7 +77,7 @@ setInterval(() => {
     }
 }, 60 * 60 * 1000);
 
-const { isPrivateIP } = require('./backfire');
+const { isPrivateIP, escapeMd } = require('./backfire');
 
 function shouldReport(ip) {
     if (!rep.enabled) return false;
@@ -113,14 +113,33 @@ function publicPort(port) {
 }
 
 // ─── Main entry point ─────────────────────────────────────────────────────────
+// Protocols with no handshake: the source IP can be spoofed, so never report to third parties.
+const SPOOFABLE = new Set(['snmp', 'portscan']);
+
+// Comments sent to external platforms are fixed per protocol: never attacker-controlled text.
+const FIXED_COMMENTS = {
+    ssh:       'HoneyAI: SSH brute-force / command execution on honeypot',
+    telnet:    'HoneyAI: Telnet brute-force on honeypot',
+    ftp:       'HoneyAI: FTP brute-force on honeypot',
+    http:      'HoneyAI: web application attack / probing on honeypot',
+    httpproxy: 'HoneyAI: open HTTP proxy abuse attempt on honeypot',
+    mcp:       'HoneyAI: MCP/API probing on honeypot',
+    mysql:     'HoneyAI: MySQL brute-force on honeypot',
+    mssql:     'HoneyAI: MSSQL brute-force on honeypot',
+    smtp:      'HoneyAI: SMTP abuse attempt on honeypot',
+    redis:     'HoneyAI: Redis unauthorized access attempt on honeypot',
+};
+
 async function report(ip, { protocol, comment, port, categories } = {}) {
+    if (SPOOFABLE.has(protocol)) return; // stats/logs only (callers log locally)
     if (!shouldReport(ip)) return;
     markReported(ip);
 
     port = publicPort(port);
 
-    const defaultComment = `Malicious activity via ${protocol?.toUpperCase() || 'UNKNOWN'} on port ${port || '?'}. Detected by automated IDS.`;
-    const finalComment   = comment || defaultComment;
+    // The caller's free-text comment stays local; only a fixed string goes out.
+    const finalComment = FIXED_COMMENTS[protocol] || `HoneyAI: malicious activity via ${String(protocol || 'unknown').replace(/[^A-Za-z0-9_-]/g, '').toUpperCase()} on honeypot`;
+    if (comment) logger.info(`Report detail for ${ip}: ${comment}`, { protocol: 'reporter', ip });
 
     logger.info(`Reporting ${ip} to threat intel platforms`, { protocol: 'reporter', ip });
 
@@ -400,7 +419,7 @@ async function _flushTelegramBatch(ip) {
         if (data) {
             if (data.shodan_ports?.length) shodanInfo += `\nPorts: ${data.shodan_ports.join(', ')}`;
             if (data.shodan_vulns?.length) shodanInfo += `\n⚠️ CVEs: ${data.shodan_vulns.slice(0, 3).join(', ')}`;
-            if (data.shodan_hostnames?.length) shodanInfo += `\nHost: ${data.shodan_hostnames[0]}`;
+            if (data.shodan_hostnames?.length) shodanInfo += `\nHost: ${escapeMd(data.shodan_hostnames[0])}`;
             if (data.is_known_scanner) shodanInfo += '\n🔍 Known scanner';
         }
     } catch { /* best effort */ }
@@ -436,7 +455,7 @@ async function _sendTelegramNow(ip, protocol, port, details = {}, sevOverride) {
         if (shodanData) {
             if (shodanData.shodan_ports.length) shodanInfo += `\nPorts: ${shodanData.shodan_ports.join(', ')}`;
             if (shodanData.shodan_vulns.length) shodanInfo += `\n⚠️ CVEs: ${shodanData.shodan_vulns.slice(0, 3).join(', ')}`;
-            if (shodanData.shodan_hostnames.length) shodanInfo += `\nHost: ${shodanData.shodan_hostnames[0]}`;
+            if (shodanData.shodan_hostnames.length) shodanInfo += `\nHost: ${escapeMd(shodanData.shodan_hostnames[0])}`;
             if (shodanData.is_known_scanner) shodanInfo += '\n🔍 Known scanner';
         }
     } catch { /* best effort */ }
@@ -470,6 +489,20 @@ async function _sendTelegramNow(ip, protocol, port, details = {}, sevOverride) {
     }
 }
 
-module.exports = { report, submitMalware, sendTelegram, classifySeverity, assessConfidence, publicPort, shodanSelfScan: shodan.selfScan };
+// Plain-text operational alert through the existing Telegram channel (no parse_mode: text is not escaped).
+async function sendAlert(text) {
+    if (!notify.telegram?.enabled || !notify.telegram.bot_token) return;
+    try {
+        await axios.post(
+            `https://api.telegram.org/bot${notify.telegram.bot_token}/sendMessage`,
+            { chat_id: notify.telegram.chat_id, text: `HoneyAI: ${text}` },
+            { timeout: 5000 }
+        );
+    } catch (e) {
+        logger.warn(`Telegram alert failed: ${e.message}`, { protocol: 'reporter' });
+    }
+}
+
+module.exports = { report, sendAlert, submitMalware, sendTelegram, classifySeverity, assessConfidence, publicPort, shodanSelfScan: shodan.selfScan };
 
 

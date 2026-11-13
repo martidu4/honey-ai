@@ -145,7 +145,9 @@ mgmt.use((req, res, next) => {
 
     const key = req.headers['x-api-key'] || req.query.key || cookies['honeyai-key'];
     
-    if (key !== MGMT_KEY) {
+    // Constant-time compare (hash both sides so lengths always match)
+    const sha = (v) => crypto.createHash('sha256').update(String(v)).digest();
+    if (typeof key !== 'string' || !crypto.timingSafeEqual(sha(key), sha(MGMT_KEY))) {
         return res.status(401).send('Unauthorized');
     }
 
@@ -256,15 +258,26 @@ process.on('SIGTERM', () => { logger.info('Shutting down gracefully...'); proces
 process.on('SIGINT',  () => { logger.info('Interrupted. Bye!'); process.exit(0); });
 
 let crashCount = 0;
+let lastCrashAlert = 0;
+
+// Alert on the first error, then at most once an hour with the running total.
+function alertCrash(kind, detail) {
+    const now = Date.now();
+    if (lastCrashAlert && now - lastCrashAlert < 3600000) return;
+    lastCrashAlert = now;
+    require('./core/reporter').sendAlert(`${kind} (total errors so far: ${crashCount}): ${String(detail).split('\n')[0].substring(0, 200)}`).catch(() => {});
+}
 
 // Log but NEVER crash on uncaught exceptions — attackers must not be able to kill the honeypot
 process.on('uncaughtException', (err) => {
     crashCount++;
     logger.error(`Uncaught exception #${crashCount} (recovering): ${err.message}\n${err.stack || '(no stack)'}`);
+    alertCrash('Uncaught exception', err.message);
 });
 
 process.on('unhandledRejection', (reason) => {
     crashCount++;
     const msg = reason instanceof Error ? `${reason.message}\n${reason.stack || '(no stack)'}` : String(reason);
     logger.warn(`Unhandled rejection #${crashCount} (recovering): ${msg}`);
+    alertCrash('Unhandled rejection', msg);
 });

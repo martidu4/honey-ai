@@ -9,9 +9,50 @@ const dgram = require('dgram');
 const config = require('../core/config');
 const loggerModule = require('../core/logger');
 const reporter = require('../core/reporter');
-const backfire = require('../core/backfire');
+const hostProfile = require('../core/hostProfile');
 
 let socket = null;
+
+// UDP source can be spoofed: cap responses to the request size (no amplification)
+// and rate-limit per source IP (excess packets are dropped silently).
+const RATE_MAX = 10;
+const RATE_WINDOW_MS = 60000;
+const rate = new Map();
+// Global cap on responses so the honeypot cannot be used to spray many spoofed victims.
+const GLOBAL_MAX = 120;
+let globalStart = 0;
+let globalCount = 0;
+
+function globalLimited() {
+    const now = Date.now();
+    if (now - globalStart > RATE_WINDOW_MS) { globalStart = now; globalCount = 0; }
+    return ++globalCount > GLOBAL_MAX;
+}
+
+function rateLimited(ip) {
+    const now = Date.now();
+    let e = rate.get(ip);
+    if (!e || now - e.start > RATE_WINDOW_MS) {
+        e = { start: now, n: 0 };
+        rate.set(ip, e);
+    }
+    e.n++;
+    return e.n > RATE_MAX;
+}
+
+function responseWithin(parseResult, maxBytes) {
+    const list = parseResult.oidBytesList || [];
+    maxBytes = Math.min(3 * maxBytes, 512);
+    // Full sysDescr first; a single-OID GET may only fit the short form (no build string).
+    const shortDescr = `Linux ${hostProfile.hostname} ${hostProfile.kernel} x86_64`;
+    for (const descr of [undefined, shortDescr]) {
+        for (let n = list.length; n > 0; n--) {
+            const buf = buildSnmpResponse({ ...parseResult, oidBytesList: list.slice(0, n) }, descr);
+            if (buf && buf.length <= maxBytes) return buf;
+        }
+    }
+    return null;
+}
 
 function readBerLength(buffer, pos) {
     let len = buffer[pos++];
@@ -69,7 +110,7 @@ function buildTlv(tag, valueBuffer) {
 // sysDescr is one of the first things a scanner fingerprints, and "6.1.0-rpi7"
 // announced a Raspberry Pi — the host's real hardware, and inconsistent with the
 // x86_64 Debian every other protocol claims.
-function buildSnmpResponse(parseResult, responseValue = "Linux debian 6.1.0-18-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.1.76-1 x86_64") {
+function buildSnmpResponse(parseResult, responseValue = `Linux ${hostProfile.hostname} ${hostProfile.kernel} ${hostProfile.kernelVersion} x86_64`) {
     const { versionBytes, communityBytes, requestIdBytes, oidBytesList } = parseResult;
     if (!oidBytesList || oidBytesList.length === 0) return null;
     
@@ -182,8 +223,15 @@ function start(customPort) {
 
     socket = dgram.createSocket('udp4');
 
+    const gc = setInterval(() => {
+        const now = Date.now();
+        for (const [k, v] of rate) if (now - v.start > RATE_WINDOW_MS) rate.delete(k);
+    }, RATE_WINDOW_MS);
+    gc.unref();
+
     socket.on('message', (msg, rinfo) => {
         const ip = rinfo.address.replace(/^::ffff:/, '');
+        if (rateLimited(ip)) return;
         const parseResult = parseSnmp(msg);
 
         if (global.activeConnections && global.activeConnections.snmp !== undefined) {
@@ -200,8 +248,8 @@ function start(customPort) {
             const oidsStr = requests.length ? requests.join(', ') : 'none';
             loggerModule.logger.warn(`SNMP request from ${ip}: community="${community}" version=${version} OIDs=[${oidsStr}]`, { protocol: 'snmp', ip });
 
-            const respBuf = buildSnmpResponse(parseResult);
-            if (respBuf && socket) {
+            const respBuf = responseWithin(parseResult, msg.length);
+            if (respBuf && socket && !globalLimited()) {
                 socket.send(respBuf, rinfo.port, rinfo.address, (err) => {
                     if (err) {
                         loggerModule.logger.error(`Failed to send SNMP response to ${ip}: ${err.message}`, { protocol: 'snmp', ip });
@@ -239,8 +287,6 @@ function start(customPort) {
                 comment: `Raw/malformed SNMP connection or packet`
             }).catch(() => {});
         }
-
-        backfire.scanAttackerBack(ip);
     });
 
     socket.on('error', (err) => {

@@ -18,6 +18,11 @@ const sseConnections = new Map();
 const SSE_COUNTS = new Map();
 setInterval(() => SSE_COUNTS.clear(), 60_000).unref();
 
+// Defense in depth: attacker-supplied names end up in stats, blog LLM and public web
+function cleanField(v) {
+    return String(v ?? '').substring(0, 64).replace(/[^A-Za-z0-9_.:/-]/g, '_');
+}
+
 function start(customPort) {
     const cfg = config.protocols.mcp;
     if (!cfg?.enabled && !customPort) return;
@@ -82,8 +87,8 @@ function start(customPort) {
                 ip,
                 port,
                 attack_type: 'mcp_initialize',
-                client_name: params.clientInfo?.name || 'unknown',
-                client_version: params.clientInfo?.version || 'unknown'
+                client_name: cleanField(params.clientInfo?.name) || 'unknown',
+                client_version: cleanField(params.clientInfo?.version) || 'unknown'
             });
 
             return jsonRpcResponse(id, {
@@ -170,7 +175,8 @@ function start(customPort) {
         }
 
         if (method === 'tools/call') {
-            const toolName = params.name;
+            // Defense in depth: tool name ends up in stats, blog LLM and public web
+            const toolName = cleanField(params.name);
             const args = params.arguments || {};
             const argsStr = sanitizeForLog(JSON.stringify(args));
 

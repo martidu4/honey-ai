@@ -11,6 +11,7 @@ const config = require('../core/config');
 const { logger, logEvent } = require('../core/logger');
 
 const ai = config.ai;
+const hostProfile = require('../core/hostProfile');
 
 // ─── Input limits ─────────────────────────────────────────────────────────────
 const MAX_INPUT_BYTES  = 512;   // Max attacker input sent to LLM
@@ -26,7 +27,6 @@ let _ollamaInFlight = 0;
 const _ollamaQueue  = [];
 const _ipRateMap    = new Map(); // ip -> { count, resetAt }
 const _sessionLLMCount = new Map(); // ip -> count of LLM calls this session
-const _bootTime = Date.now() - (86400000 * (30 + Math.floor(Math.random() * 60))); // Simulated boot: 30-90 days ago
 
 // ─── LLM response cache ───────────────────────────────────────────────────────
 // Scanners hammer the same commands over and over (today: shell x144, sh x144,
@@ -103,7 +103,9 @@ function _resetAiCache() {
 // get the static fallback immediately instead of piling up.
 const MAX_OLLAMA_QUEUE = 12;
 
-function _acquireOllamaSlot() {
+// Waiting in the queue is capped too (the LLM timeout only starts once a slot is held):
+// with Ollama hung, the Nth waiter would otherwise block for minutes.
+function _acquireOllamaSlot(waitMs = Math.min(ai.timeout || 60000, 15000)) {
     return new Promise((resolve, reject) => {
         if (_ollamaInFlight < MAX_CONCURRENT_OLLAMA) {
             _ollamaInFlight++;
@@ -111,7 +113,14 @@ function _acquireOllamaSlot() {
         } else if (_ollamaQueue.length >= MAX_OLLAMA_QUEUE) {
             reject(new Error(`Ollama queue full (${_ollamaQueue.length})`));
         } else {
-            _ollamaQueue.push(resolve);
+            const entry = { resolve: null };
+            const timer = setTimeout(() => {
+                const i = _ollamaQueue.indexOf(entry);
+                if (i !== -1) _ollamaQueue.splice(i, 1);
+                reject(new Error(`Ollama queue wait timeout (${waitMs}ms)`));
+            }, waitMs);
+            entry.resolve = () => { clearTimeout(timer); resolve(); };
+            _ollamaQueue.push(entry);
         }
     });
 }
@@ -119,7 +128,7 @@ function _acquireOllamaSlot() {
 function _releaseOllamaSlot() {
     if (_ollamaQueue.length > 0) {
         const next = _ollamaQueue.shift();
-        next(); // slot transferred, count stays the same
+        next.resolve(); // slot transferred, count stays the same
     } else {
         _ollamaInFlight--;
     }
@@ -352,7 +361,7 @@ function getStaticSSHResponse(input) {
 
     // uname variants
     if (lower === 'uname' || lower === 'uname -s') return 'Linux';
-    if (lower.startsWith('uname')) return `Linux debian 6.1.0-${18 + (Date.now() % 5)}-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.1.${76 + (Date.now() % 10)}-1 (2024-0${1 + (Date.now() % 9)}-${10 + (Date.now() % 20)}) x86_64 GNU/Linux`;
+    if (lower.startsWith('uname')) return `Linux ${hostProfile.hostname} ${hostProfile.kernel} ${hostProfile.kernelVersion} x86_64 GNU/Linux`;
 
     // pwd
     if (base === 'pwd') return '/root';
@@ -363,8 +372,9 @@ function getStaticSSHResponse(input) {
         const hh = String(now.getHours()).padStart(2, '0');
         const mm = String(now.getMinutes()).padStart(2, '0');
         const ss = String(now.getSeconds()).padStart(2, '0');
-        const uptimeDays = Math.floor((Date.now() - _bootTime) / 86400000);
-        const uptimeHours = Math.floor(((Date.now() - _bootTime) % 86400000) / 3600000);
+        const upSecs = hostProfile.uptimeSeconds();
+        const uptimeDays = Math.floor(upSecs / 86400);
+        const uptimeHours = Math.floor((upSecs % 86400) / 3600);
         const load1 = (0.01 + Math.random() * 0.15).toFixed(2);
         const load5 = (0.01 + Math.random() * 0.10).toFixed(2);
         const load15 = (0.00 + Math.random() * 0.05).toFixed(2);
@@ -388,7 +398,7 @@ function getStaticSSHResponse(input) {
     if (lower.startsWith('/ip')) return 'eth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500\n        inet 10.0.2.15  netmask 255.255.255.0  broadcast 10.0.2.255';
 
     // hostname
-    if (base === 'hostname') return 'debian';
+    if (base === 'hostname') return hostProfile.hostname;
 
     // free
     if (base === 'free') {
@@ -405,7 +415,7 @@ function getStaticSSHResponse(input) {
     if (base === 'lscpu') return 'Architecture:                    x86_64\nCPU(s):                          4\nModel name:                      Intel(R) Xeon(R) CPU E5-2686 v4 @ 2.30GHz\nThread(s) per core:              1\nCore(s) per socket:              4';
 
     // top (static snapshot)
-    if (base === 'top') return 'top - 10:23:45 up 43 days, 2:15,  1 user,  load average: 0.08, 0.03, 0.01\nTasks: 112 total,   1 running, 111 sleeping,   0 stopped,   0 zombie\n%Cpu(s):  2.1 us,  0.8 sy,  0.0 ni, 96.9 id,  0.1 wa,  0.0 hi,  0.1 si\nMiB Mem :   7961.2 total,   4418.3 free,   1216.4 used,   2326.5 buff/cache\n  PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND\n  512 root      20   0  457832  12456   8234 S   1.3   0.2   2:14.56 apache2\n  890 mysql     20   0 1254632  89012  12345 S   0.7   1.1   8:42.13 mysqld';
+    if (base === 'top') return `top - ${new Date().toTimeString().slice(0, 8)} up ${Math.floor(hostProfile.uptimeSeconds() / 86400)} days, ${Math.floor((hostProfile.uptimeSeconds() % 86400) / 3600)}:${String(Math.floor((hostProfile.uptimeSeconds() % 3600) / 60)).padStart(2, '0')},  1 user,  load average: 0.08, 0.03, 0.01\nTasks: 112 total,   1 running, 111 sleeping,   0 stopped,   0 zombie\n%Cpu(s):  2.1 us,  0.8 sy,  0.0 ni, 96.9 id,  0.1 wa,  0.0 hi,  0.1 si\nMiB Mem :   7961.2 total,   4418.3 free,   1216.4 used,   2326.5 buff/cache\n  PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND\n  512 root      20   0  457832  12456   8234 S   1.3   0.2   2:14.56 apache2\n  890 mysql     20   0 1254632  89012  12345 S   0.7   1.1   8:42.13 mysqld`;
 
     // crontab
     if (lower === 'crontab -l') return '# m h  dom mon dow   command\n*/5 * * * * /usr/bin/php /var/www/html/cron.php\n0 2 * * * /usr/local/bin/backup.sh';
@@ -570,7 +580,9 @@ async function generate({ protocol = 'http', attackerInput, context = {} }) {
             return '$22\r\nPostgres!Pr0d#2024@db1';
         }
         if (cleanInput === 'INFO') {
-            return '$169\r\n# Server\r\nredis_version:7.2.4\r\nredis_mode:standalone\r\nos:Linux 6.1.0 x86_64\r\narch_bits:64\r\ntcp_port:6379\r\nuptime_in_seconds:864000\r\nuptime_in_days:10\r\n\r\n# Clients\r\nconnected_clients:3\r\n\r\n# Memory\r\nused_memory:1048576\r\nused_memory_human:1.00M\r\n';
+            const upSecs = hostProfile.uptimeSeconds();
+            const info = `# Server\r\nredis_version:7.2.4\r\nredis_mode:standalone\r\nos:Linux ${hostProfile.kernel} x86_64\r\narch_bits:64\r\ntcp_port:6379\r\nuptime_in_seconds:${upSecs}\r\nuptime_in_days:${Math.floor(upSecs / 86400)}\r\n\r\n# Clients\r\nconnected_clients:3\r\n\r\n# Memory\r\nused_memory:1048576\r\nused_memory_human:1.00M\r\n`;
+            return `$${Buffer.byteLength(info)}\r\n${info}`;
         }
         if (cleanInput.startsWith('CONFIG')) {
             return '-ERR unknown command';
@@ -681,6 +693,11 @@ Generate the protocol response (raw output only):`;
         logger.warn(`${err.message} — serving static fallback (${protocol})`, { protocol });
         return getFallback(protocol, context);
     }
+    // Optional hint from callers: attacker already disconnected, skip the LLM call
+    if (typeof context.isClosed === 'function' && context.isClosed()) {
+        _releaseOllamaSlot();
+        return getFallback(protocol, context);
+    }
     // Track per-IP LLM usage for session budgeting
     _sessionLLMCount.set(context.ip, (_sessionLLMCount.get(context.ip) || 0) + 1);
     try {
@@ -715,7 +732,7 @@ Generate the protocol response (raw output only):`;
         return response;
     } catch (err) {
         logger.warn(`AI generation failed (${protocol}): ${err.message}`, { protocol });
-        return getFallback(protocol);
+        return getFallback(protocol, context);
     } finally {
         _releaseOllamaSlot();
     }
@@ -750,7 +767,7 @@ async function queryOllama(system, prompt, numPredict = 512, timeoutMs = null) {
             stream:  false,
             // Keep the model resident. With "5s" it was evicted between attacks,
             // so every request paid a full model load + prompt prefill on CPU.
-            keep_alive: "2h",  // idle unload cost 1.3-9.4s of model load on the next attacker
+            keep_alive: ai.keep_alive || '2h',  // idle unload cost 1.3-9.4s of model load on the next attacker
             options: { temperature: ai.temperature || 0.9, num_predict: numPredict, num_ctx: 2048 }
         }, { 
             signal: controller.signal

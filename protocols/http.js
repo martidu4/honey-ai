@@ -491,7 +491,7 @@ function start(customPort) {
         const aiResponse = await ai.generate({
             protocol: 'http',
             attackerInput: `Attack type detected: ${attackType}\n\n${attackerInput}`,
-            context: { ip, port: cfg.port, path }
+            context: { ip, port: cfg.port, path, isClosed: () => req.socket.destroyed }
         });
 
         const isPromptInjection = ai.detectPromptInjection && ai.detectPromptInjection(combinedInput);

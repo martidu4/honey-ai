@@ -12,10 +12,15 @@ const { logger, logEvent } = require('./logger');
 
 const notify = config.notifications;
 
+// Escape for Telegram legacy Markdown (attacker-controlled text like PTR records)
+function escapeMd(text) {
+    return String(text).replace(/([_*`\[\\])/g, '\\$1');
+}
+
 async function sendTelegramAlert(ip, openPorts, hostname) {
     if (!notify.telegram?.enabled || !notify.telegram.bot_token) return;
     const portsStr = openPorts.join(', ');
-    const hostStr = hostname ? ` (${hostname})` : '';
+    const hostStr = hostname ? ` (${escapeMd(hostname)})` : '';
     const msg = `💥 *[Operation Spine]*\nAttacker \`${ip}\`${hostStr} scanned.\nOpen ports: *${portsStr}* (Public services exposed on the internet).`;
     try {
         await axios.post(
@@ -162,5 +167,6 @@ function resetBackfireCache() {
 module.exports = {
     scanAttackerBack,
     isPrivateIP,
+    escapeMd,
     resetBackfireCache
 };
