@@ -329,12 +329,13 @@ const MAX_STREAM_WRITABLE_BYTES = 256 * 1024;
 // Concurrent SSH connections per IP and idle cutoff (no data from the client).
 const MAX_SSH_CONC_PER_IP = 10;
 const SSH_IDLE_TIMEOUT_MS = 10 * 60_000;
+const SSH_HANDSHAKE_TIMEOUT_MS = 30_000;
 const sshConcByIP = new Map();
 
 // Per-session virtual FS caps, so `echo ... >> f` loops cannot grow memory without bound.
 // Only attacker-written entries count; the shared canary contents seeded at login do not.
 const MAX_VFS_FILE_CHARS  = 64 * 1024;
-const MAX_VFS_TOTAL_CHARS = 256 * 1024;
+const MAX_VFS_TOTAL_CHARS = 128 * 1024;
 const MAX_VFS_ENTRIES     = 200;
 
 // SSH "gzip bomb" (random bytes on `cat *.gz`). Every byte is real upload from a Pi on a home
@@ -388,7 +389,7 @@ function isTarpitCommand(cmd) {
 }
 
 function startInteractiveSSH(cfg) {
-    const srv = new ssh2.Server({
+    const sshd = new ssh2.Server({
         hostKeys: [HOST_KEY.privateKey],
         // No `banner`: in ssh2 that is a USERAUTH_BANNER printed before the password
         // prompt, which a stock OpenSSH never sends (a honeypot tell).
@@ -408,26 +409,6 @@ function startInteractiveSSH(cfg) {
             }
             return;
         }
-
-        const concKey = normalizeIP(ip);
-        const conc = sshConcByIP.get(concKey) || 0;
-        if (conc >= MAX_SSH_CONC_PER_IP) {
-            logger.warn(`SSH concurrent connection limit hit for ${ip}`, { protocol: 'ssh', ip });
-            if (client._sock && typeof client._sock.destroy === 'function') client._sock.destroy();
-            else client.destroy();
-            return;
-        }
-        sshConcByIP.set(concKey, conc + 1);
-        let concReleased = false;
-        const releaseConc = () => {
-            if (concReleased) return;
-            concReleased = true;
-            const n = (sshConcByIP.get(concKey) || 1) - 1;
-            if (n > 0) sshConcByIP.set(concKey, n); else sshConcByIP.delete(concKey);
-        };
-        client.on('close', releaseConc);
-        client.on('error', releaseConc);
-        if (client._sock) client._sock.on('close', releaseConc);
 
         // Idle cutoff: reset on every byte received from the client.
         let idleTimer = null;
@@ -495,6 +476,8 @@ function startInteractiveSSH(cfg) {
         });
 
         client.on('ready', () => {
+            // Handshake done: drop the 30 s pre-auth socket timeout, the idle timer takes over
+            if (client._sock) client._sock.setTimeout(0);
             logger.info(`Login accepted — shell session starting`, { protocol: 'ssh', ip });
 
             // Pre-seed per-client session state
@@ -565,6 +548,25 @@ function startInteractiveSSH(cfg) {
         client.on('end',   () => logger.info(`Session ended`, { protocol: 'ssh', ip }));
     });
 
+    // Own TCP server: ssh2 only emits 'connection' after the client ident and has no
+    // handshake timeout, so silent sockets would pin every slot. Count per IP and time out here.
+    const srv = net.createServer((socket) => {
+        const concKey = normalizeIP((socket.remoteAddress || 'unknown').replace(/^::ffff:/, ''));
+        const conc = sshConcByIP.get(concKey) || 0;
+        if (conc >= MAX_SSH_CONC_PER_IP) {
+            logger.warn(`SSH concurrent connection limit hit for ${concKey}`, { protocol: 'ssh', ip: concKey });
+            socket.destroy();
+            return;
+        }
+        sshConcByIP.set(concKey, conc + 1);
+        // Released only here, once the socket is really closed
+        socket.once('close', () => {
+            const n = (sshConcByIP.get(concKey) || 1) - 1;
+            if (n > 0) sshConcByIP.set(concKey, n); else sshConcByIP.delete(concKey);
+        });
+        socket.setTimeout(SSH_HANDSHAKE_TIMEOUT_MS, () => socket.destroy());
+        sshd.injectSocket(socket);
+    });
     srv.maxConnections = 500;
 
     const port = cfg.port || 2222;

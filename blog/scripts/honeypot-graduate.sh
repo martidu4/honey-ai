@@ -85,6 +85,8 @@ try:
                 ts_str_clean = ts_str.rstrip('Z').split('.')[0]
                 ts = datetime.strptime(ts_str_clean, '%Y-%m-%dT%H:%M:%S')
                 if ts < cutoff: continue
+                # SNMP/portscan are UDP/probe-based and spoofable; proxied events carry a forwarded IP
+                if e.get('protocol') in ('snmp', 'portscan') or e.get('via_proxy') is True: continue
                 ip = e.get('ip','')
                 # Only real addresses: the value ends up in grep, iptables and Telegram HTML
                 try: ipaddress.ip_address(ip)

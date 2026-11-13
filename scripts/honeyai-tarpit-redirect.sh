@@ -27,9 +27,9 @@ fi
 # Extract unique IPs with action: "tarpit" or severity: "critical"
 # events.json is JSONL (one JSON object per line), not a single JSON array.
 if command -v jq >/dev/null 2>&1; then
-    ips=$(jq -r 'select(.action == "tarpit" or .severity == "critical") | .ip // empty' "$EVENTS_FILE" 2>/dev/null | sort -u)
+    ips=$(jq -r 'select((.action == "tarpit" or .severity == "critical") and .via_proxy != true and .protocol != "snmp" and .protocol != "portscan") | .ip // empty' "$EVENTS_FILE" 2>/dev/null | sort -u)
 else
-    ips=$(grep -E '"action"\s*:\s*"tarpit"|"severity"\s*:\s*"critical"' "$EVENTS_FILE" | grep -oE '"ip"\s*:\s*"[0-9.]+"' | sed -E 's/.*"([0-9.]+)".*/\1/' | sort -u)
+    ips=$(grep -E '"action"\s*:\s*"tarpit"|"severity"\s*:\s*"critical"' "$EVENTS_FILE" | grep -vE '"via_proxy":true|"protocol":"(snmp|portscan)"' | grep -oE '"ip"\s*:\s*"[0-9.]+"' | sed -E 's/.*"([0-9.]+)".*/\1/' | sort -u)
 fi
 
 for ip in $ips; do

@@ -34,6 +34,17 @@ const REPORT_COOLDOWN_MS = 15 * 60 * 1000;
 const _telegramCooldown = new Map(); // ip → { lastSent, hitCount }
 const TELEGRAM_COOLDOWN_MS = 5 * 60 * 1000; // 5 min per IP
 
+// Cooldown key: IPv6 collapses to its /64, since one host usually owns the whole
+// prefix and rotating addresses inside it must not bypass the limits.
+function cooldownKey(ip) {
+  if (!ip.includes(':')) return ip;
+  const [head, tail = ''] = ip.toLowerCase().split('::');
+  const h = head ? head.split(':') : [];
+  const t = tail ? tail.split(':') : [];
+  const groups = ip.includes('::') ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t] : h;
+  return groups.slice(0, 4).map(g => g.replace(/^0+(?=.)/, '')).join(':') + '::/64';
+}
+
 // Evict the oldest entry so the maps cannot grow without bound
 // (Vercel serverless = short lived, but just in case).
 function trim(map) {
@@ -51,9 +62,10 @@ export async function reportToAllPlatforms(ip, categories = '19,21') {
   if (!isReportableIp(ip)) return;
 
   const now = Date.now();
-  const last = _reportCooldown.get(ip);
+  const key = cooldownKey(ip);
+  const last = _reportCooldown.get(key);
   if (last && now - last < REPORT_COOLDOWN_MS) return;
-  _reportCooldown.set(ip, now);
+  _reportCooldown.set(key, now);
   trim(_reportCooldown);
 
   const comment = REPORT_TEXT[categories] || DEFAULT_REPORT_TEXT;
@@ -118,7 +130,7 @@ export async function reportToAllPlatforms(ip, categories = '19,21') {
   if (OTX_KEY && OTX_PULSE) {
     const indicator = {
       indicator: ip,
-      type: 'IPv4',
+      type: ip.includes(':') ? 'IPv6' : 'IPv4',
       title: 'Web honeypot trap',
       description: comment,
     };
@@ -154,13 +166,14 @@ export async function alertTelegram(ip, path, ua, opts = {}) {
 
   // Per-IP rate limit: 1 alert per 5 minutes, count suppressed hits
   const now = Date.now();
-  const entry = _telegramCooldown.get(ip);
+  const tgKey = cooldownKey(ip);
+  const entry = _telegramCooldown.get(tgKey);
   if (entry && (now - entry.lastSent) < TELEGRAM_COOLDOWN_MS) {
     entry.hitCount++;
     return; // suppress — already alerted recently
   }
   const hitInfo = entry?.hitCount > 0 ? `\n🔁 <b>${entry.hitCount} hits suppressed</b> since last alert` : '';
-  _telegramCooldown.set(ip, { lastSent: now, hitCount: 0 });
+  _telegramCooldown.set(tgKey, { lastSent: now, hitCount: 0 });
   trim(_telegramCooldown);
 
   const emoji = opts.emoji ||

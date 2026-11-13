@@ -99,7 +99,7 @@ const VALID_EVENT_KEYS = new Set([
     'machine', 'share', 'operation', 'status', 'dst_ip', 'dst_port', 'src_port',
     'proto', 'error_code', 'error_message', 'target_file', 'action', 'severity',
     'exfil_bytes', 'save_path', 'client_name', 'client_version', 'tool_arguments',
-    'repository', 'metadata', 'vnc_response', 'down', 'keysym', 'key_char'
+    'repository', 'metadata', 'vnc_response', 'down', 'keysym', 'key_char', 'via_proxy'
 ]);
 
 /**
