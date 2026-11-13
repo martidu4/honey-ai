@@ -1,6 +1,6 @@
 ---
 import BaseLayout from '../../layouts/BaseLayout.astro';
-import { getCollection } from 'astro:content';
+import { getCollection, render } from 'astro:content';
 
 export async function getStaticPaths() {
   const reports = await getCollection('reports');
@@ -11,7 +11,7 @@ export async function getStaticPaths() {
 }
 
 const { report } = Astro.props;
-const { Content } = await report.render();
+const { Content } = await render(report);
 
 const d = report.data;
 

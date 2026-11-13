@@ -37,7 +37,7 @@ function formatDate(d: Date) {
 
       <div class="blog-list">
         {page.data.map(post => (
-          <a class="blog-card" href={`/blog/${post.slug}`}>
+          <a class="blog-card" href={`/blog/${post.id}`}>
             <div class="blog-card-header">
               <span class="blog-card-date">{formatDate(post.data.date)}</span>
               <span class={`severity ${post.data.severity}`}>
