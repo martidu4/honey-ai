@@ -17,6 +17,7 @@ const crypto   = require('crypto');
 const traps    = require('../core/traps');
 const backfire = require('../core/backfire');
 const { sleep } = require('../core/jitter');
+const hostProfile = require('../core/hostProfile');
 const { safeRegexMatch, normalizeIP } = require('../core/utils');
 
 // ─── Protocol definitions ─────────────────────────────────────────────────────
@@ -78,7 +79,7 @@ const PROTOCOLS = {
     smtp: {
         key:        'smtp',
         port:       25,
-        banner:     '220 mail.example.com ESMTP Postfix (Ubuntu)\r\n',
+        banner:     '220 mail.example.com ESMTP Postfix (Debian)\r\n',
         prompt:     null,
         categories: '11,18',
         hardcoded: {
@@ -96,7 +97,7 @@ const PROTOCOLS = {
     mysql: {
         key:        'mysql',
         port:       3306,
-        banner:     Buffer.from('4a0000000a382e302e333500010000003132333435363738008f8221020008001500000000000000000000313233343536373839303132006d7973716c5f6e61746976655f70617373776f726400', 'hex'),
+        banner:     Buffer.from('4a0000000a382e302e333600010000003132333435363738008f8221020008001500000000000000000000313233343536373839303132006d7973716c5f6e61746976655f70617373776f726400', 'hex'),
         binary:     true,
         prompt:     null,
         categories: '15,18'
@@ -151,19 +152,25 @@ const PROTOCOLS = {
 };
 
 // ─── Per-IP connection rate limit ─────────────────────────────────────────────
-const CONNECTION_COUNTS = new Map(); // ip → count
+const CONNECTION_COUNTS = new Map(); // `${proto}:${ip}` → count (per protocol, so a multi-port scan does not exhaust the quota)
 const MAX_CONNECTIONS_PER_IP = 10;
+const MAX_MYSQL_CONNECTIONS = 20; // global simultaneous MySQL sessions
+let mysqlActive = 0;
+const MAX_MYSQL_EXFIL = 3; // global simultaneous infile-exfil sessions (memory cap)
+let mysqlExfilActive = 0;
 
 setInterval(() => CONNECTION_COUNTS.clear(), 60 * 1000).unref(); // Reset every minute
 
 /**
  * Returns connection rate limit status for an IP.
+ * @param {string} protoKey
  * @param {string} ip
  * @returns {number} 0: Under limit, 1: First time exceeding limit, 2: Already exceeded
  */
-function getRateLimitStatus(ip) {
-    const count = (CONNECTION_COUNTS.get(ip) || 0) + 1;
-    CONNECTION_COUNTS.set(ip, count);
+function getRateLimitStatus(protoKey, ip) {
+    const key = `${protoKey}:${ip}`;
+    const count = (CONNECTION_COUNTS.get(key) || 0) + 1;
+    CONNECTION_COUNTS.set(key, count);
     
     if (count === MAX_CONNECTIONS_PER_IP + 1) {
         return 1; // First block
@@ -214,7 +221,7 @@ function startServer(proto, port) {
         socket.on('error', decrement);
 
         // ── Rate limiting ──────────────────────────────────────────────────
-        const limitStatus = getRateLimitStatus(normalizeIP(ip));
+        const limitStatus = getRateLimitStatus(proto.key, normalizeIP(ip));
         if (limitStatus > 0) {
             if (limitStatus === 1) {
                 logger.warn(`Rate limit hit for ${ip} (further connections silenced)`, { protocol: proto.key, ip });
@@ -223,7 +230,16 @@ function startServer(proto, port) {
             return;
         }
 
-        const count = CONNECTION_COUNTS.get(ip) || 0;
+        if (proto.key === 'mysql') {
+            if (mysqlActive >= MAX_MYSQL_CONNECTIONS) {
+                socket.destroy();
+                return;
+            }
+            mysqlActive++;
+            socket.once('close', () => { mysqlActive--; });
+        }
+
+        const count = CONNECTION_COUNTS.get(`${proto.key}:${normalizeIP(ip)}`) || 0;
         logger.info(`New connection (${count} this minute)`, { protocol: proto.key, ip });
 
         socket.setTimeout(120_000);
@@ -238,18 +254,37 @@ function startServer(proto, port) {
         const queue    = [];
         let lineBuffer = '';
 
+        const MAX_QUEUE = 1000; // per-connection cap; excess commands are dropped
+        let queueClosed = false; // set when a trap takes over the socket
+
         function enqueue(line) {
+            if (queueClosed || queue.length >= MAX_QUEUE) return;
             queue.push(line);
-            if (!processing) drainQueue();
+            if (!processing) {
+                drainQueue().catch((err) => {
+                    logger.error(`TCP queue error (${proto.key}): ${err.message}`, { protocol: proto.key, ip, error: err.stack });
+                });
+            }
         }
 
+        // Iterative drain (no recursion → no stack overflow on long queues).
+        // runCommand resolves true to continue with the next command, falsy to stop.
         async function drainQueue() {
-            if (queue.length === 0) { processing = false; return; }
+            if (processing) return;
             processing = true;
+            try {
+                while (queue.length > 0) {
+                    const line = queue.shift();
+                    if (!line || line.length < 1) continue;
+                    const keepGoing = await runCommand(line);
+                    if (!keepGoing) { queue.length = 0; queueClosed = true; break; }
+                }
+            } finally {
+                processing = false;
+            }
+        }
 
-            const line = queue.shift();
-            if (!line || line.length < 1) { drainQueue(); return; }
-
+        async function runCommand(line) {
             try {
                 // Check for config-defined custom commands first (low-code option)
                 const cleanCmd = line.trim();
@@ -288,8 +323,7 @@ function startServer(proto, port) {
                         }
                     }
                     if (matched) {
-                        drainQueue();
-                        return;
+                        return true;
                     }
                 }
 
@@ -323,8 +357,7 @@ function startServer(proto, port) {
                 if (proto.hardcoded && proto.hardcoded[cmdKey]) {
                     if (!socket.destroyed) socket.write(proto.hardcoded[cmdKey]);
                     if (cmdKey === 'QUIT') { socket.end(); return; }
-                    drainQueue();
-                    return;
+                    return true;
                 }
 
                 // MED-03 + LOW-01: Dynamic FTP responses (TYPE A/I, PASV with random port)
@@ -332,8 +365,7 @@ function startServer(proto, port) {
                     const args = line.split(/\s+/).slice(1).join(' ');
                     const dynamicResponse = proto.dynamicHardcoded[cmdKey](args, socket);
                     if (!socket.destroyed) socket.write(dynamicResponse);
-                    drainQueue();
-                    return;
+                    return true;
                 }
 
                 if (proto.key === 'redis') {
@@ -355,14 +387,12 @@ function startServer(proto, port) {
                         };
                         const resp = KNOWN_KEYS[key] || '$-1\r\n';
                         if (!socket.destroyed) socket.write(resp);
-                        drainQueue();
-                        return;
+                        return true;
                     }
                     // Handle SET/DEL statically
                     if (cmd === 'SET' || cmd === 'DEL' || cmd === 'SETNX' || cmd === 'SETEX' || cmd === 'EXPIRE') {
                         if (!socket.destroyed) socket.write(cmd === 'DEL' ? ':1\r\n' : '+OK\r\n');
-                        drainQueue();
-                        return;
+                        return true;
                     }
                     
                     if (REDIS_AI_COMMANDS.includes(cmd)) {
@@ -370,28 +400,26 @@ function startServer(proto, port) {
                         const redisResponse = await ai.generate({
                             protocol: 'redis',
                             attackerInput: line,
-                            context: { ip, port }
+                            context: { ip, port, isClosed: () => socket.destroyed }
                         });
                         if (!socket.destroyed) {
                             let formatted = redisResponse;
                             if (!formatted.endsWith('\r\n')) formatted += '\r\n';
                             socket.write(formatted);
                         }
-                        drainQueue();
-                        return;
+                        return true;
                     }
                     // Truly unknown commands → ERR
                     const args = parts.slice(1).map(arg => `'${arg}'`).join(' ');
                     const errResponse = `-ERR unknown command '${cmd.toLowerCase()}', with args beginning with: ${args ? args + ' ' : ''}\r\n`;
                     if (!socket.destroyed) socket.write(errResponse);
-                    drainQueue();
-                    return;
+                    return true;
                 }
 
                 const response = await ai.generate({
                     protocol:     proto.key,
                     attackerInput: line,
-                    context:      { ip, port }
+                    context:      { ip, port, isClosed: () => socket.destroyed }
                 });
 
                 if (!socket.destroyed) {
@@ -450,16 +478,19 @@ function startServer(proto, port) {
                 logger.error(`TCP command execution error (${proto.key}): ${err.message}`, { protocol: proto.key, ip, error: err.stack });
                 if (!socket.destroyed) socket.write('Connection error.\r\n');
             }
-
-            drainQueue(); // Process next command
+            return true;
         }
 
         // ── MySQL Rogue Server variables ───────────────────────────────────
         let mysqlState = 0; // 0: Handshake sent, 1: Auth OK sent, 2: Waiting query, 3: Requested infile
         let mysqlExfilFile = '/etc/passwd';
         let mysqlSeqNum = 0;
-        let mysqlFileBuffer = Buffer.alloc(0);
-        let mysqlIncomingBuffer = Buffer.alloc(0);
+        const mysqlFileChunks = [];
+        let mysqlFileSize = 0;
+        let mysqlInChunks = []; // incoming bytes, joined only when a full packet is available
+        let mysqlInLen = 0;
+        let mysqlExfilCounted = false;
+        if (proto.key === 'mysql') socket.once('close', () => { if (mysqlExfilCounted) mysqlExfilActive--; });
 
         // ── Redis RESP variables ───────────────────────────────────────────
         let redisBuffer = '';
@@ -472,6 +503,7 @@ function startServer(proto, port) {
         let telnetBuffer = Buffer.alloc(0);
         let telnetState = 'awaitingUsername';
         let telnetUsername = '';
+        const telnetPending = []; // lines received during the auth delay
 
         function processRedisCommand(line) {
             const safeInput = sanitizeForLog(line);
@@ -494,8 +526,34 @@ function startServer(proto, port) {
             enqueue(line.substring(0, 512));
         }
 
+        function processShellLine(line) {
+            if (line.trim().length === 0) return;
+
+            // Log with sanitized input (strip control chars to prevent log injection)
+            const safeInput = sanitizeForLog(line);
+            logger.info(`Command: "${safeInput}"`, { protocol: proto.key, ip });
+
+            logEvent({
+                protocol: proto.key,
+                ip,
+                port,
+                input: safeInput.substring(0, 200)
+            });
+
+            // Report after first real command
+            reporter.report(ip, {
+                protocol: proto.key,
+                port,
+                comment: `${proto.key.toUpperCase()} unauthorized access: "${safeInput.substring(0, 100)}"`,
+                categories: proto.categories
+            }).catch(() => {});
+
+            // Enqueue for sequential AI processing
+            enqueue(line.substring(0, 512)); // Cap input to AI at 512 chars
+        }
+
         // ── Data handler — accumulate by line, don't call AI per raw chunk ─
-        socket.on('data', async (data) => {
+        async function onData(data) {
             // Telnet state machine interceptor (strip Telnet IAC options / negotiations)
             if (proto.key === 'telnet') {
                 if (telnetBuffer.length + data.length > 65536) {
@@ -785,24 +843,47 @@ function startServer(proto, port) {
 
             // MySQL Rogue Server state machine interceptor
             if (proto.key === 'mysql') {
-                if (mysqlIncomingBuffer.length === 0 && data.length < 4) {
+                if (mysqlInLen === 0 && data.length < 4) {
                     socket.destroy();
                     return;
                 }
-                mysqlIncomingBuffer = Buffer.concat([mysqlIncomingBuffer, data]);
+                // Outside the infile-exfil state packets are tiny: cap declared length and buffer at 64 KB.
+                // In the exfil state the client streams the file, so allow 1 MB per packet (total capped below).
+                const mysqlMaxPkt = mysqlState === 3 ? 1048576 : 65536; // exfil packet cap 1 MB
+                if (mysqlInLen + data.length > mysqlMaxPkt + 4) {
+                    logger.warn(`MySQL input overflow from ${ip}, disconnecting`, { protocol: 'mysql', ip });
+                    socket.destroy();
+                    return;
+                }
+                mysqlInChunks.push(data);
+                mysqlInLen += data.length;
+                const mysqlJoin = () => {
+                    if (mysqlInChunks.length > 1) mysqlInChunks = [Buffer.concat(mysqlInChunks, mysqlInLen)];
+                    return mysqlInChunks[0];
+                };
                 try {
-                    while (mysqlIncomingBuffer.length >= 4) {
-                        const packetLen = mysqlIncomingBuffer.readUIntLE(0, 3);
-                        const seqId = mysqlIncomingBuffer[3];
+                    while (mysqlInLen >= 4) {
+                        const hdr = mysqlInChunks[0].length >= 4 ? mysqlInChunks[0] : mysqlJoin();
+                        const packetLen = hdr.readUIntLE(0, 3);
+                        const seqId = hdr[3];
 
-                        if (mysqlIncomingBuffer.length < 4 + packetLen) {
+                        if (packetLen > (mysqlState === 3 ? 1048576 : 65536)) {
+                            logger.warn(`MySQL oversized packet (${packetLen} bytes) from ${ip}, disconnecting`, { protocol: 'mysql', ip });
+                            socket.destroy();
+                            return;
+                        }
+
+                        if (mysqlInLen < 4 + packetLen) {
                             // Incomplete packet, wait for more data
                             break;
                         }
 
-                        const packet = mysqlIncomingBuffer.slice(4, 4 + packetLen);
+                        const all = mysqlJoin();
+                        const packet = all.slice(4, 4 + packetLen);
                         // Consume from accumulator
-                        mysqlIncomingBuffer = mysqlIncomingBuffer.slice(4 + packetLen);
+                        const rest = all.slice(4 + packetLen);
+                        mysqlInChunks = rest.length ? [rest] : [];
+                        mysqlInLen = rest.length;
 
                         mysqlSeqNum = seqId;
 
@@ -910,11 +991,11 @@ function startServer(proto, port) {
                                     continue;
                                 }
                                 if (queryLower.match(/select\s+@@version\b/) || queryLower === 'select version()') {
-                                    socket.write(makeSingleResult('@@version', '8.0.35-0ubuntu0.22.04.1', seq));
+                                    socket.write(makeSingleResult('@@version', '8.0.36', seq));
                                     continue;
                                 }
                                 if (queryLower.includes('@@hostname')) {
-                                    socket.write(makeSingleResult('@@hostname', 'db-prod-01', seq));
+                                    socket.write(makeSingleResult('@@hostname', hostProfile.hostname, seq));
                                     continue;
                                 }
                                 if (queryLower.includes('@@datadir')) {
@@ -960,6 +1041,17 @@ function startServer(proto, port) {
                                     queryLower.match(/select\s+.*password/) ||
                                     queryLower.match(/select\s+.*from\s+/);
 
+                                if (isSuspicious && mysqlExfilActive >= MAX_MYSQL_EXFIL) {
+                                    // Exfil slots full: plain ER_NOT_ALLOWED_COMMAND, session continues
+                                    const msg = Buffer.from('#42000The used command is not allowed with this MySQL version', 'utf8');
+                                    const errBody = Buffer.concat([Buffer.from([0xff, 0x48, 0x04]), msg]);
+                                    const errHdr = Buffer.alloc(4);
+                                    errHdr.writeUIntLE(errBody.length, 0, 3);
+                                    errHdr[3] = seq;
+                                    socket.write(Buffer.concat([errHdr, errBody]));
+                                    continue;
+                                }
+
                                 if (isSuspicious) {
                                     mysqlExfilFile = Math.random() > 0.5 ? '/etc/passwd' : 'C:\\Windows\\win.ini';
                                     logger.warn(`MySQL Rogue INFILE triggered by: "${query.substring(0, 80)}" from ${ip}`, { protocol: 'mysql', ip });
@@ -985,6 +1077,8 @@ function startServer(proto, port) {
                                     const requestPacket = traps.makeMySQLInfileRequest(mysqlExfilFile, seq);
                                     socket.write(requestPacket);
                                     mysqlState = 3;
+                                    mysqlExfilCounted = true;
+                                    mysqlExfilActive++;
                                     continue;
                                 }
 
@@ -1045,16 +1139,17 @@ function startServer(proto, port) {
                             // Receiving file content chunks
                             if (packetLen > 0) {
                                 const payload = packet;
-                                if (mysqlFileBuffer.length + payload.length > 16777216) { // 16MB limit
+                                if (mysqlFileSize + payload.length > 4194304) { // 4MB limit
                                     logger.warn(`MySQL Rogue Server exfil limit exceeded from ${ip}, disconnecting`, { protocol: 'mysql', ip });
                                     socket.destroy();
                                     return;
                                 }
-                                mysqlFileBuffer = Buffer.concat([mysqlFileBuffer, payload]);
+                                mysqlFileChunks.push(payload);
+                                mysqlFileSize += payload.length;
                             } else {
                                 // EOF received (length 0)
-                                const exfilContent = mysqlFileBuffer.toString('utf8');
-                                logger.warn(`MySQL Rogue Server exfiltrated ${mysqlFileBuffer.length} bytes from ${ip} (${mysqlExfilFile})`, { protocol: 'mysql', ip });
+                                const exfilContent = Buffer.concat(mysqlFileChunks, mysqlFileSize).toString('utf8');
+                                logger.warn(`MySQL Rogue Server exfiltrated ${mysqlFileSize} bytes from ${ip} (${mysqlExfilFile})`, { protocol: 'mysql', ip });
 
                                 // Save to disk securely
                                 const sanitizeFilename = (mysqlExfilFile.replace(/[^a-zA-Z0-9]/g, '_'));
@@ -1073,7 +1168,7 @@ function startServer(proto, port) {
                                     port,
                                     attack_type: 'mysql_rogue_infile_completed',
                                     target_file: mysqlExfilFile,
-                                    exfil_bytes: mysqlFileBuffer.length,
+                                    exfil_bytes: mysqlFileSize,
                                     save_path: savePath,
                                     action: 'tarpit',
                                     severity: 'critical'
@@ -1123,6 +1218,9 @@ function startServer(proto, port) {
                         socket.write('Password: ');
                         telnetState = 'awaitingPassword';
                     } else if (telnetState === 'awaitingPassword') {
+                        // Lock the state BEFORE the auth delay: anything the client sends meanwhile
+                        // is queued and replayed in order after the banner (not taken as a 2nd password).
+                        telnetState = 'authenticating';
                         // MED #12: Apply auth delay (anti-fingerprinting), skip in mock mode for tests
                         if (process.env.MOCK_OLLAMA !== 'true') {
                             await sleep(2000, 3000);
@@ -1136,44 +1234,29 @@ function startServer(proto, port) {
                             attack_type: 'telnet_login_success',
                             username: telnetUsername
                         });
-                        // Was the host's REAL kernel string (rpi-2712 / aarch64):
-                        // it leaked that this runs on a Raspberry Pi 5, and it
-                        // contradicted every other answer (hostname -> "debian",
-                        // uname -> x86_64, lscpu -> Xeon E5-2686). Keep this line
-                        // in sync with getStaticSSHResponse in ai/engine.js.
-                        socket.write('\r\nLinux debian 6.1.0-18-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.1.76-1 (2024-02-01) x86_64\r\n\r\nLast login: Fri Jun 12 10:24:15 2026 from 10.0.0.35\r\n');
+                        // Same fake host identity as SSH (core/hostProfile.js).
+                        socket.write(`\r\nLinux ${hostProfile.hostname} ${hostProfile.kernel} ${hostProfile.kernelVersion} x86_64\r\n\r\nLast login: Fri Jun 12 10:24:15 2026 from 10.0.0.35\r\n`);
                         if (proto.prompt) {
                             socket.write(proto.prompt);
                         }
                         telnetState = 'authenticated';
+                        const pending = telnetPending.splice(0);
+                        for (const pl of pending) processShellLine(pl);
+                    } else if (telnetState === 'authenticating') {
+                        if (telnetPending.length < 100) telnetPending.push(trimmed);
                     }
                     continue;
                 }
 
-                if (line.trim().length === 0) continue;
-
-                // Log with sanitized input (strip control chars to prevent log injection)
-                const safeInput = sanitizeForLog(line);
-                logger.info(`Command: "${safeInput}"`, { protocol: proto.key, ip });
-
-                logEvent({
-                    protocol: proto.key,
-                    ip,
-                    port,
-                    input: safeInput.substring(0, 200)
-                });
-
-                // Report after first real command
-                reporter.report(ip, {
-                    protocol: proto.key,
-                    port,
-                    comment: `${proto.key.toUpperCase()} unauthorized access: "${safeInput.substring(0, 100)}"`,
-                    categories: proto.categories
-                }).catch(() => {});
-
-                // Enqueue for sequential AI processing
-                enqueue(line.substring(0, 512)); // Cap input to AI at 512 chars
+                processShellLine(line);
             }
+        }
+
+        socket.on('data', (data) => {
+            onData(data).catch((err) => {
+                logger.error(`TCP data handler error (${proto.key}): ${err.message}`, { protocol: proto.key, ip, error: err.stack });
+                socket.destroy();
+            });
         });
 
         socket.on('close', () => {
@@ -1214,7 +1297,7 @@ function startVncServer(proto, port) {
         socket.on('close', decrement);
         socket.on('error', decrement);
 
-        const limitStatus = getRateLimitStatus(ip);
+        const limitStatus = getRateLimitStatus('vnc', ip);
         if (limitStatus > 0) {
             if (limitStatus === 1) {
                 logger.warn(`Rate limit hit for ${ip} (further connections silenced)`, { protocol: 'vnc', ip });
@@ -1223,7 +1306,7 @@ function startVncServer(proto, port) {
             return;
         }
 
-        const count = CONNECTION_COUNTS.get(ip) || 0;
+        const count = CONNECTION_COUNTS.get(`vnc:${ip}`) || 0;
         logger.info(`New VNC connection (${count} this minute)`, { protocol: 'vnc', ip });
 
         socket.setTimeout(60000); // 60s timeout for active sessions
@@ -1386,13 +1469,13 @@ function startRdpServer(proto, port) {
         socket.on('close', decrement);
         socket.on('error', decrement);
 
-        const limitStatus = getRateLimitStatus(ip);
+        const limitStatus = getRateLimitStatus('rdp', ip);
         if (limitStatus > 0) {
             socket.destroy();
             return;
         }
 
-        const count = CONNECTION_COUNTS.get(ip) || 0;
+        const count = CONNECTION_COUNTS.get(`rdp:${ip}`) || 0;
         logger.info(`New RDP connection (${count} this minute)`, { protocol: 'rdp', ip });
 
         socket.setTimeout(15000);
