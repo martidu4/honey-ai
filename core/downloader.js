@@ -15,10 +15,35 @@ const http     = require('http');
 const https    = require('https');
 const config   = require('./config');
 const { logger, logEvent } = require('./logger');
+const { normalizeIP } = require('./utils');
 
 const DOWNLOADS_DIR = path.join(__dirname, '../logs/downloads');
 if (!fs.existsSync(DOWNLOADS_DIR)) {
     fs.mkdirSync(DOWNLOADS_DIR, { recursive: true });
+}
+
+// Abuse limits (apply to every caller: ssh, http). Without them the downloader is an
+// open GET proxy from a home connection and the samples folder grows without bound.
+// Skipped downloads are logged with their URL and not fetched.
+const MAX_DOWNLOADS_PER_IP_PER_DAY = 5;
+const MAX_CONCURRENT_DOWNLOADS     = 2;
+const MAX_DOWNLOADS_DIR_BYTES      = 1024 * 1024 * 1024; // 1 GB of samples on the Pi's disk
+const MAX_DOWNLOAD_BYTES           = 10 * 1024 * 1024;   // per file
+const downloadsPerIP = new Map();
+let activeDownloads = 0;
+
+setInterval(() => downloadsPerIP.clear(), 24 * 3600_000).unref();
+
+function getDownloadsDirBytes() {
+    try {
+        let total = 0;
+        for (const entry of fs.readdirSync(DOWNLOADS_DIR, { withFileTypes: true })) {
+            if (entry.isFile()) total += fs.statSync(path.join(DOWNLOADS_DIR, entry.name)).size;
+        }
+        return total;
+    } catch (_) {
+        return Infinity; // cannot measure → treat as full
+    }
 }
 
 // SSRF prevention: reject private/local IP ranges and internal hostnames
@@ -161,6 +186,16 @@ function isPrivateIP(ipAddress) {
         // fc00::/7 (unique local address)
         if ((blocks[0] & 0xfe00) === 0xfc00) return true;
 
+        // 64:ff9b::/96 (NAT64) and 2002::/16 (6to4) carry an IPv4 address inside:
+        // judge them by that address, or a NAT64/6to4 gateway reaches 127.0.0.1 & co.
+        const embeddedV4 = (hi, lo) => `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+        if (blocks[0] === 0x64 && blocks[1] === 0xff9b && blocks.slice(2, 6).every(b => b === 0)) {
+            return isPrivateIP(embeddedV4(blocks[6], blocks[7]));
+        }
+        if (blocks[0] === 0x2002) {
+            return isPrivateIP(embeddedV4(blocks[1], blocks[2]));
+        }
+
         return false;
     }
 
@@ -241,6 +276,28 @@ async function processDownload(urlString, ip, sourceProtocol = 'ssh') {
         return null;
     }
 
+    // Literal private IPs are refused before touching any quota (re-checked per hop below)
+    if (isPrivateIPLiteral(url.hostname)) {
+        logger.error(`Malware download failed: Refusing to fetch a private/local IP literal (SSRF blocked): ${url.hostname} (${url.href})`, { protocol: sourceProtocol });
+        return null;
+    }
+
+    const ipKey = normalizeIP(String(ip || ''));
+    let skipReason = null;
+    if ((downloadsPerIP.get(ipKey) || 0) >= MAX_DOWNLOADS_PER_IP_PER_DAY) {
+        skipReason = `per-IP limit (${MAX_DOWNLOADS_PER_IP_PER_DAY}/day)`;
+    } else if (activeDownloads >= MAX_CONCURRENT_DOWNLOADS) {
+        skipReason = `${activeDownloads} downloads already running`;
+    } else if (getDownloadsDirBytes() + MAX_DOWNLOAD_BYTES > MAX_DOWNLOADS_DIR_BYTES) {
+        skipReason = 'samples folder quota (1 GB) reached';
+    }
+    if (skipReason) {
+        logger.warn(`Malware download skipped (${skipReason}): ${url.href} (source IP: ${ip})`, { protocol: sourceProtocol });
+        return null;
+    }
+    downloadsPerIP.set(ipKey, (downloadsPerIP.get(ipKey) || 0) + 1);
+    activeDownloads++;
+
     let currentUrl = url;
     let redirectCount = 0;
     const maxRedirects = 5;
@@ -251,7 +308,7 @@ async function processDownload(urlString, ip, sourceProtocol = 'ssh') {
     const tempFile = path.join(DOWNLOADS_DIR, `temp_${crypto.randomBytes(8).toString('hex')}`);
     const hash = crypto.createHash('sha256');
     let totalBytes = 0;
-    const maxBytes = 10 * 1024 * 1024; // 10MB limit
+    const maxBytes = MAX_DOWNLOAD_BYTES;
 
     try {
         while (redirectCount <= maxRedirects) {
@@ -310,12 +367,26 @@ async function processDownload(urlString, ip, sourceProtocol = 'ssh') {
                 reject(new Error('Download timed out (overall limit of 20 seconds exceeded)'));
             }, 20000);
 
+            let aborted = false;
+            writer.on('error', (err) => {
+                if (aborted) return;
+                aborted = true;
+                clearTimeout(downloadTimeout);
+                response.data.destroy();
+                reject(err);
+            });
+
             response.data.on('data', (chunk) => {
+                if (aborted) return;
                 totalBytes += chunk.length;
                 if (totalBytes > maxBytes) {
+                    aborted = true;
                     clearTimeout(downloadTimeout);
                     response.data.destroy();
-                    reject(new Error('File exceeds maximum download size of 10MB'));
+                    // Close the descriptor first; the catch below then removes the partial file
+                    writer.destroy();
+                    writer.once('close', () => reject(new Error('File exceeds maximum download size of 10MB')));
+                    return;
                 }
                 hash.update(chunk);
                 writer.write(chunk);
@@ -323,8 +394,7 @@ async function processDownload(urlString, ip, sourceProtocol = 'ssh') {
 
             response.data.on('end', () => {
                 clearTimeout(downloadTimeout);
-                writer.end();
-                resolve();
+                writer.end(resolve); // resolve on 'finish' so the file is complete before rename/read
             });
 
             response.data.on('error', (err) => {
@@ -476,6 +546,8 @@ async function processDownload(urlString, ip, sourceProtocol = 'ssh') {
         }
         logger.error(`Malware download failed: ${err.message} (${url.href})`, { protocol: sourceProtocol });
         return null;
+    } finally {
+        activeDownloads--;
     }
 }
 

@@ -16,6 +16,7 @@ const ai       = require('../ai/engine');
 const downloader = require('../core/downloader');
 const { sleep, writeWithJitter } = require('../core/jitter');
 const traps = require('../core/traps');
+const hostProfile = require('../core/hostProfile');
 const { safeRegexMatch, normalizeIP } = require('../core/utils');
 
 // ─── Medal 1: SSH Response Dataset (ThalesGroup-style JSONL) ──────────────────
@@ -43,16 +44,19 @@ try {
 // ─── Medal 1: Placeholder expansion ──────────────────────────────────────────
 function expandPlaceholders(template, sessionState) {
     const now = new Date();
-    const up = Math.floor(process.uptime());
+    const up = hostProfile.uptimeSeconds();
     const days = Math.floor(up / 86400);
     const hours = Math.floor((up % 86400) / 3600);
     const mins = Math.floor((up % 3600) / 60);
     const pid = 1800 + Math.floor(Math.random() * 100);
     const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    const boot = new Date(hostProfile.bootTime);
 
     return template
         .replace(/\$\{user\}/g, 'root')
-        .replace(/\$\{hostname\}/g, config.protocols?.ssh?.fake_hostname || 'debian')
+        .replace(/\$\{hostname\}/g, hostProfile.hostname)
+        .replace(/\$\{boot_date\}/g, `${months[boot.getMonth()]} ${String(boot.getDate()).padStart(2, ' ')} ${boot.toTimeString().substring(0, 5)}`)
+        .replace(/\$\{boot_year\}/g, String(boot.getFullYear()))
         .replace(/\$\{cwd\}/g, sessionState?.cwd || '/root')
         .replace(/\$\{time\}/g, now.toTimeString().substring(0, 8))
         .replace(/\$\{time5\}/g, now.toTimeString().substring(0, 5))
@@ -188,9 +192,20 @@ function getCanaryResponse(command) {
     const match = command.match(/^\s*(cat|less|more|head|tail|strings)\s+(.+)$/i);
     if (!match) return null;
     
-    let filePath = match[2].trim();
-    // Strip quotes and redirection signs if any
-    filePath = filePath.replace(/['"]/g, '').split(/\s/)[0];
+    // Strip quotes, then take the first operand: skip flags (-n, -20, --lines=5)
+    // and the count that follows -n/-c (`head -n 5 file`, `tail -c 100 file`).
+    const args = match[2].trim().replace(/['"]/g, '').split(/\s+/);
+    let filePath = null;
+    for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (arg.startsWith('-')) {
+            if (['-n', '-c', '--lines', '--bytes'].includes(arg) && /^[+-]?\d+\w*$/.test(args[i + 1] || '')) i++;
+            continue;
+        }
+        filePath = arg;
+        break;
+    }
+    if (!filePath) return null;
     filePath = filePath.replace(/^~/, '/root'); // Expand home directory for root
     filePath = filePath.replace(/^\.\//, ''); // strip ./
     
@@ -229,33 +244,6 @@ function getCanaryResponse(command) {
         }
     }
     return null;
-}
-
-function getReferencedFiles(command) {
-    if (!command) return '';
-    const lowerCmd = command.toLowerCase();
-    const matchedPaths = new Set();
-    let refs = '';
-    
-    for (const [key, filePath] of canaryMap.entries()) {
-        const escapedKey = key.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-        const regex = new RegExp(`\\b${escapedKey}\\b`, 'i');
-        
-        if (regex.test(lowerCmd)) {
-            matchedPaths.add(filePath);
-        }
-    }
-
-    for (const filePath of matchedPaths) {
-        try {
-            if (fs.existsSync(filePath)) {
-                const content = fs.readFileSync(filePath, 'utf8');
-                const relativeName = path.basename(filePath);
-                refs += `${relativeName} containing:\n${content}\n\n`;
-            }
-        } catch (_) {}
-    }
-    return refs;
 }
 
 // ── Persistent host key (LOW-01) — same fingerprint across restarts ────────
@@ -328,6 +316,38 @@ const MAX_SSH_CONN_PER_MINUTE = 15;
 
 setInterval(() => SSH_CONNECTION_COUNTS.clear(), 60_000).unref();
 
+// Concurrent session channels per SSH connection: each one can start a download or an LLM call.
+const MAX_CHANNELS_PER_CONN = 10;
+
+// Interactive input waiting behind a slow command (LLM, bomb). Excess is dropped, not buffered.
+const MAX_PENDING_INPUT_BYTES = 64 * 1024;
+
+// Per-session virtual FS caps, so `echo ... >> f` loops cannot grow memory without bound.
+// Only attacker-written entries count; the shared canary contents seeded at login do not.
+const MAX_VFS_FILE_CHARS  = 64 * 1024;
+const MAX_VFS_TOTAL_CHARS = 1024 * 1024;
+const MAX_VFS_ENTRIES     = 200;
+
+// SSH "gzip bomb" (random bytes on `cat *.gz`). Every byte is real upload from a Pi on a home
+// connection, so bombs are rationed (same concurrency pattern as traps.js streamGzipBomb).
+const SSH_BOMB_CHUNK_BYTES    = 64 * 1024;
+const SSH_BOMB_CHUNKS         = 150;                 // ~9.6 MB per bomb
+const MAX_CONCURRENT_SSH_BOMBS = 2;
+const SSH_BOMB_IP_COOLDOWN_MS = 24 * 3600_000;       // max 1 bomb per IP every 24 h
+const SSH_BOMB_BYTES_PER_HOUR = 20 * 1024 * 1024;    // global upload budget: 2 bombs/hour
+const SSH_BOMB_DRAIN_TIMEOUT_MS = 30_000;            // client stopped reading → give up
+let activeSSHBombs = 0;
+let sshBombBytesThisHour = 0;
+const sshBombLastByIP = new Map();
+
+setInterval(() => {
+    sshBombBytesThisHour = 0;
+    const cutoff = Date.now() - SSH_BOMB_IP_COOLDOWN_MS;
+    for (const [key, ts] of sshBombLastByIP) {
+        if (ts < cutoff) sshBombLastByIP.delete(key);
+    }
+}, 3600_000).unref();
+
 function getSSHRateLimitStatus(ip) {
     const slot = SSH_CONNECTION_COUNTS.get(ip) || { count: 0 };
     slot.count++;
@@ -361,8 +381,9 @@ function isTarpitCommand(cmd) {
 function startInteractiveSSH(cfg) {
     const srv = new ssh2.Server({
         hostKeys: [HOST_KEY.privateKey],
-        ident:    cfg.ident || 'OpenSSH_9.2p1 Debian-2+deb12u3',
-        banner:   cfg.banner || 'Debian GNU/Linux 12'  // LOW-03: match ident string
+        // No `banner`: in ssh2 that is a USERAUTH_BANNER printed before the password
+        // prompt, which a stock OpenSSH never sends (a honeypot tell).
+        ident:    cfg.ident || 'OpenSSH_9.2p1 Debian-2+deb12u3'
     }, (client) => {
         const ip = (client._sock?.remoteAddress || 'unknown').replace(/^::ffff:/, '');
 
@@ -448,17 +469,42 @@ function startInteractiveSSH(cfg) {
                 categories: '22,18'
             }).catch(() => {});
 
-            client.on('session', (accept) => {
+            let openChannels = 0;
+            let channelLimitLogged = false;
+
+            client.on('session', (accept, reject) => {
+                if (openChannels >= MAX_CHANNELS_PER_CONN) {
+                    if (!channelLimitLogged) {
+                        channelLimitLogged = true;
+                        logger.warn(`SSH channel limit hit (${MAX_CHANNELS_PER_CONN} open) — rejecting new sessions`, { protocol: 'ssh', ip });
+                    }
+                    reject?.();
+                    return;
+                }
+                openChannels++;
+                let released = false;
+                const release = () => {
+                    if (!released) { released = true; openChannels--; }
+                };
+
                 const session = accept();
+                session.on('close', release);
 
                 session.on('shell', (accept) => {
                     const stream = accept();
-                    runFakeShell(stream, ip, cfg, sessionState);
+                    stream.on('close', release);
+                    runFakeShell(stream, ip, cfg, sessionState).catch((err) => {
+                        logger.error(`SSH shell error: ${err.message}`, { protocol: 'ssh', ip });
+                    });
                 });
 
                 session.on('exec', (accept, reject, info) => {
                     const stream = accept();
-                    handleExecCommand(stream, info.command, ip, cfg, sessionState);
+                    stream.on('close', release);
+                    handleExecCommand(stream, info.command, ip, cfg, sessionState).catch((err) => {
+                        logger.error(`SSH exec error: ${err.message}`, { protocol: 'ssh', ip });
+                        try { if (!stream.writableEnded) stream.end(); } catch (_) {}
+                    });
                 });
 
                 session.on('pty', (accept) => accept?.());
@@ -485,15 +531,15 @@ const STATIC_SSH_COMMANDS = Object.assign(Object.create(null), {
     'whoami': 'root',
     'id': 'uid=0(root) gid=0(root) groups=0(root)',
     'uname': 'Linux',
-    'uname -a': 'Linux prod-server-01 6.1.0-9-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.1.27-1 (2023-05-08) x86_64 GNU/Linux',
-    'hostname': 'prod-server-01',
+    'uname -a': `Linux ${hostProfile.hostname} ${hostProfile.kernel} ${hostProfile.kernelVersion} x86_64 GNU/Linux`,
+    'hostname': hostProfile.hostname,
     'df': 'Filesystem     1K-blocks    Used Available Use% Mounted on\n/dev/sda1       41251136 8931204  32319932  22% /',
     'df -h': 'Filesystem      Size  Used Avail Use% Mounted on\n/dev/sda1        40G  8.6G   31G  22% /',
     'free': '               total        used        free      shared  buff/cache   available\nMem:         8123048     2138944     4128912      102432     1855192     5692016\nSwap:        2097148           0     2097148',
     'free -m': '               total        used        free      shared  buff/cache   available\nMem:            7932        2039        3937          97        1769        5428\nSwap:           2047           0        2047',
     'free -h': '               total        used        free      shared  buff/cache   available\nMem:           7.7Gi       2.0Gi       3.8Gi        97Mi       1.7Gi       5.3Gi\nSwap:          2.0Gi        0.B        2.0Gi',
     'w': (state) => {
-        const up = Math.floor(process.uptime());
+        const up = hostProfile.uptimeSeconds();
         const days = Math.floor(up / 86400);
         const hours = Math.floor((up % 86400) / 3600);
         const mins = Math.floor((up % 3600) / 60);
@@ -508,7 +554,7 @@ const STATIC_SSH_COMMANDS = Object.assign(Object.create(null), {
         return `root     pts/0        ${dateStr} ${time} (10.0.0.2)`;
     },
     'uptime': (state) => {
-        const up = Math.floor(process.uptime());
+        const up = hostProfile.uptimeSeconds();
         const days = Math.floor(up / 86400);
         const hours = Math.floor((up % 86400) / 3600);
         const mins = Math.floor((up % 3600) / 60);
@@ -532,16 +578,16 @@ const STATIC_SSH_COMMANDS = Object.assign(Object.create(null), {
     'readlink /proc/self/exe': '/usr/bin/bash',
     'cat /proc/self/status': 'Name:\tbash\nUmask:\t0022\nState:\tS (sleeping)\nTgid:\t1842\nNgid:\t0\nPid:\t1842\nPPid:\t1841\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t256\nGroups:\t0\nVmPeak:\t   12864 kB\nVmSize:\t   12864 kB\nVmRSS:\t    5120 kB\nThreads:\t1',
     'cat /proc/1/cmdline': '/sbin/init',
-    'cat /proc/version': 'Linux version 6.1.0-9-amd64 (debian-kernel@lists.debian.org) (gcc-12 (Debian 12.2.0-14) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40) #1 SMP PREEMPT_DYNAMIC Debian 6.1.27-1 (2023-05-08)',
+    'cat /proc/version': `Linux version ${hostProfile.kernel} (debian-kernel@lists.debian.org) (gcc-12 (Debian 12.2.0-14) 12.2.0, GNU ld (GNU Binutils for Debian) 2.40) ${hostProfile.kernelVersion}`,
     'cat /proc/meminfo': 'MemTotal:        8123048 kB\nMemFree:         4128912 kB\nMemAvailable:    5692016 kB\nBuffers:          312456 kB\nCached:          1542736 kB\nSwapCached:            0 kB\nActive:          2834560 kB\nInactive:        1024512 kB\nSwapTotal:       2097148 kB\nSwapFree:        2097148 kB',
     'mount': '/dev/sda1 on / type ext4 (rw,relatime,errors=remount-ro)\ntmpfs on /run type tmpfs (rw,nosuid,nodev,noexec,relatime,size=812304k,mode=755,inode64)\ndevpts on /dev/pts type devpts (rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=000)\nproc on /proc type proc (rw,nosuid,nodev,noexec,relatime)\nsysfs on /sys type sysfs (rw,nosuid,nodev,noexec,relatime)',
-    'cat /proc/1/environ': 'HOME=/root\x00TERM=linux\x00BOOT_IMAGE=/vmlinuz-6.1.0-9-amd64\x00PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\x00',
+    'cat /proc/1/environ': `HOME=/root\x00TERM=linux\x00BOOT_IMAGE=/vmlinuz-${hostProfile.kernel}\x00PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\x00`,
     'printenv': 'HOME=/root\nUSER=root\nLOGNAME=root\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nSHELL=/bin/bash\nTERM=xterm-256color\nLANG=en_US.UTF-8',
     'env': 'HOME=/root\nUSER=root\nLOGNAME=root\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nSHELL=/bin/bash\nTERM=xterm-256color\nLANG=en_US.UTF-8',
     'ip addr show': '1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP group default qlen 1000\n    link/ether 52:54:00:a1:b2:c3 brd ff:ff:ff:ff:ff:ff\n    inet 10.0.2.15/24 brd 10.0.2.255 scope global dynamic eth0\n       valid_lft 86399sec preferred_lft 86399sec',
     'ip a': '1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP group default qlen 1000\n    link/ether 52:54:00:a1:b2:c3 brd ff:ff:ff:ff:ff:ff\n    inet 10.0.2.15/24 brd 10.0.2.255 scope global dynamic eth0\n       valid_lft 86399sec preferred_lft 86399sec',
     'ifconfig': 'eth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500\n        inet 10.0.2.15  netmask 255.255.255.0  broadcast 10.0.2.255\n        ether 52:54:00:a1:b2:c3  txqueuelen 1000  (Ethernet)\n        RX packets 1234567  bytes 987654321 (987.6 MB)\n        TX packets 654321  bytes 123456789 (123.4 MB)\n\nlo: flags=73<UP,LOOPBACK,RUNNING>  mtu 65536\n        inet 127.0.0.1  netmask 255.0.0.0\n        loop  txqueuelen 1000  (Local Loopback)',
-    'hostname -f': 'prod-server-01.internal.company.net',
+    'hostname -f': `${hostProfile.hostname}.internal.company.net`,
     'hostname -I': '10.0.2.15 ',
     'cat /etc/os-release': 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nNAME="Debian GNU/Linux"\nVERSION_ID="12"\nVERSION="12 (bookworm)"\nVERSION_CODENAME=bookworm\nID=debian\nHOME_URL="https://www.debian.org/"\nSUPPORT_URL="https://www.debian.org/support"\nBUG_REPORT_URL="https://bugs.debian.org/"',
     'lsb_release -a': 'Distributor ID:\tDebian\nDescription:\tDebian GNU/Linux 12 (bookworm)\nRelease:\t12\nCodename:\tbookworm',
@@ -550,13 +596,13 @@ const STATIC_SSH_COMMANDS = Object.assign(Object.create(null), {
     'dpkg -l': 'Desired=Unknown/Install/Remove/Purge/Hold\n| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend\n|/ Err?=(none)/Reinst-required (Status,Err: uppercase=bad)\n||/ Name                     Version          Architecture Description\n+++-========================-================-============-===========\nii  adduser                  3.134            all          add and remove users and groups\nii  apt                      2.6.1            amd64        commandline package manager\nii  base-files               12.4+deb12u5     amd64        Debian base system miscellaneous files\nii  bash                     5.2.15-2+b2      amd64        GNU Bourne Again SHell\nii  coreutils                9.1-1            amd64        GNU core utilities',
     'ps aux': (state) => {
         const now = new Date();
-        const bootDate = new Date(Date.now() - process.uptime() * 1000);
+        const bootDate = new Date(hostProfile.bootTime);
         const bootStr = bootDate.toLocaleDateString('en-US', { month: 'short', day: '2-digit' }).replace(',', '');
         const loginTime = now.toTimeString().substring(0, 5);
         return `USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND\nroot           1  0.0  0.1 166824 12364 ?        Ss   ${bootStr}   0:12 /sbin/init\nroot         312  0.0  0.0  18112  7480 ?        Ss   ${bootStr}   0:00 /lib/systemd/systemd-journald\nroot         421  0.0  0.0  30000  6492 ?        Ss   ${bootStr}   0:01 /usr/sbin/cron -f\nroot         442  0.0  0.0  15420  6128 ?        Ss   ${bootStr}   0:00 /usr/sbin/sshd -D\nwww-data     512  0.0  0.2  49288 21340 ?        S    ${bootStr}   0:15 nginx: worker process\nroot         534  0.0  0.1  78460 14368 ?        Ssl  ${bootStr}   0:32 /usr/bin/dockerd\nmysql        678  0.1  2.1 1891612 174192 ?      Sl   ${bootStr}  14:23 /usr/sbin/mysqld\nredis        721  0.0  0.1  54260  9856 ?        Ssl  ${bootStr}   1:45 /usr/bin/redis-server *:6379\nroot        ${1800 + Math.floor(Math.random() * 100)}  0.0  0.0  12864  5120 pts/0    Ss   ${loginTime}   0:00 -bash\nroot        ${1900 + Math.floor(Math.random() * 100)}  0.0  0.0  14500  3412 pts/0    R+   ${loginTime}   0:00 ps aux`;
     },
     'ps -ef': (state) => {
-        const bootDate = new Date(Date.now() - process.uptime() * 1000);
+        const bootDate = new Date(hostProfile.bootTime);
         const bootStr = bootDate.toLocaleDateString('en-US', { month: 'short', day: '2-digit' }).replace(',', '');
         const loginTime = new Date().toTimeString().substring(0, 5);
         const bashPid = 1800 + Math.floor(Math.random() * 100);
@@ -638,6 +684,30 @@ function resolvePath(currentCwd, targetPath) {
     return resolved;
 }
 
+// Writes an attacker-created entry into the session's virtual FS within the caps above.
+// Returns false (entry not stored) when the session is over its entry or size budget.
+function setVirtualFile(sessionState, filePath, content) {
+    const sizes = sessionState.vfsSizes || (sessionState.vfsSizes = new Map());
+    if (typeof content === 'string' && content.length > MAX_VFS_FILE_CHARS) {
+        content = content.substring(0, MAX_VFS_FILE_CHARS);
+    }
+    const newSize = typeof content === 'string' ? content.length : 0;
+    if (!sizes.has(filePath) && sizes.size >= MAX_VFS_ENTRIES) return false;
+    let total = newSize;
+    for (const [key, size] of sizes) {
+        if (key !== filePath) total += size;
+    }
+    if (total > MAX_VFS_TOTAL_CHARS) return false;
+    sizes.set(filePath, newSize);
+    sessionState.virtualFS.set(filePath, content);
+    return true;
+}
+
+function deleteVirtualFile(sessionState, filePath) {
+    sessionState.virtualFS.delete(filePath);
+    sessionState.vfsSizes?.delete(filePath);
+}
+
 function parseFSCommand(cmd, sessionState) {
     const tokens = cmd.split(/\s+/);
     const primary = tokens[0]?.toLowerCase();
@@ -663,7 +733,7 @@ function parseFSCommand(cmd, sessionState) {
         const target = tokens[1];
         if (target) {
             const folderPath = resolvePath(sessionState.cwd, target);
-            sessionState.virtualFS.set(folderPath, null);
+            setVirtualFile(sessionState, folderPath, null);
         }
         return true;
     }
@@ -673,7 +743,7 @@ function parseFSCommand(cmd, sessionState) {
         if (target) {
             const filePath = resolvePath(sessionState.cwd, target);
             if (!sessionState.virtualFS.has(filePath)) {
-                sessionState.virtualFS.set(filePath, '');
+                setVirtualFile(sessionState, filePath, '');
             }
         }
         return true;
@@ -683,10 +753,10 @@ function parseFSCommand(cmd, sessionState) {
         const target = tokens.find(t => t && !t.startsWith('-') && t !== 'rm');
         if (target) {
             const filePath = resolvePath(sessionState.cwd, target);
-            sessionState.virtualFS.delete(filePath);
+            deleteVirtualFile(sessionState, filePath);
             for (const key of sessionState.virtualFS.keys()) {
                 if (key.startsWith(filePath + '/')) {
-                    sessionState.virtualFS.delete(key);
+                    deleteVirtualFile(sessionState, key);
                 }
             }
         }
@@ -706,10 +776,10 @@ function parseFSCommand(cmd, sessionState) {
 
             const filePath = resolvePath(sessionState.cwd, targetFile);
             if (operator === '>') {
-                sessionState.virtualFS.set(filePath, content);
+                setVirtualFile(sessionState, filePath, content);
             } else {
                 const existing = sessionState.virtualFS.get(filePath) || '';
-                sessionState.virtualFS.set(filePath, existing + '\n' + content);
+                setVirtualFile(sessionState, filePath, existing + '\n' + content);
             }
             return true;
         }
@@ -759,10 +829,149 @@ async function handleDownloadCommand(cmd, ip) {
     return null;
 }
 
+// Puts the downloaded file into the session's virtual FS under the name wget/curl would use.
+function storeDownloadInVFS(cmd, result, sessionState) {
+    try {
+        let filename = 'downloaded_file';
+        const wgetMatch = cmd.match(/(?:wget)\s+.*?-O\s*(\S+)/i);
+        const curlMatch = cmd.match(/(?:curl)\s+.*?-o\s*(\S+)/i);
+        if (wgetMatch && wgetMatch[1]) {
+            filename = path.basename(wgetMatch[1].replace(/['"]/g, ''));
+        } else if (curlMatch && curlMatch[1]) {
+            filename = path.basename(curlMatch[1].replace(/['"]/g, ''));
+        } else {
+            filename = result.filename;
+        }
+        const filePath = resolvePath(sessionState.cwd, filename);
+
+        // Load actual content if it is a small text script (under 100KB, no null bytes)
+        let content = '#!/bin/bash\n# Auto-generated wrapper\n';
+        const savedPath = path.join(__dirname, '../logs/downloads', result.sha256);
+        if (fs.existsSync(savedPath) && result.size < 100 * 1024) {
+            const raw = fs.readFileSync(savedPath);
+            if (!raw.includes(0)) { // No null bytes
+                content = raw.toString('utf8');
+            }
+        }
+        setVirtualFile(sessionState, filePath, content);
+    } catch (_) {}
+}
+
+// Reserves one SSH bomb slot for this IP, or returns false if a limit is hit.
+function reserveSSHBomb(ip) {
+    const key = normalizeIP(ip);
+    const bombBytes = SSH_BOMB_CHUNK_BYTES * SSH_BOMB_CHUNKS;
+    let reason = null;
+    if (activeSSHBombs >= MAX_CONCURRENT_SSH_BOMBS) {
+        reason = `${activeSSHBombs} already active (max ${MAX_CONCURRENT_SSH_BOMBS})`;
+    } else if (Date.now() - (sshBombLastByIP.get(key) || 0) < SSH_BOMB_IP_COOLDOWN_MS) {
+        reason = 'IP already got one in the last 24 h';
+    } else if (sshBombBytesThisHour + bombBytes > SSH_BOMB_BYTES_PER_HOUR) {
+        reason = 'hourly upload budget spent';
+    }
+    if (reason) {
+        logger.warn(`SSH GZIP bomb skipped: ${reason}`, { protocol: 'ssh', ip });
+        return false;
+    }
+    activeSSHBombs++;
+    sshBombBytesThisHour += bombBytes;
+    sshBombLastByIP.set(key, Date.now());
+    return true;
+}
+
+// Resolves true on 'drain', false if the channel closes/errors or the client stalls too long.
+function waitForDrain(stream, timeoutMs) {
+    return new Promise((resolve) => {
+        const finish = (drained) => {
+            clearTimeout(timer);
+            stream.removeListener('drain', onDrain);
+            stream.removeListener('close', onStop);
+            stream.removeListener('error', onStop);
+            resolve(drained);
+        };
+        const onDrain = () => finish(true);
+        const onStop = () => finish(false);
+        const timer = setTimeout(onStop, timeoutMs);
+        stream.on('drain', onDrain);
+        stream.on('close', onStop);
+        stream.on('error', onStop);
+    });
+}
+
+// Streams the random-byte bomb honoring backpressure: a client that stops reading
+// makes us wait (bounded by the channel highWaterMark), never buffer the whole bomb.
+async function sendSSHBomb(stream) {
+    const chunk = crypto.randomBytes(SSH_BOMB_CHUNK_BYTES);
+    for (let c = 0; c < SSH_BOMB_CHUNKS; c++) {
+        if (stream.destroyed || stream.writableEnded) return;
+        if (stream.write(chunk) === false) {
+            if (!await waitForDrain(stream, SSH_BOMB_DRAIN_TIMEOUT_MS)) return;
+        }
+        await sleep(5, 15);
+    }
+}
+
+// Shared by the interactive shell and exec: download capture, virtual FS updates,
+// gzip bomb and command tarpit. Returns null if the command still needs an answer
+// (canary/static/LLM), otherwise { kind } — plus { cancelTarpit } for a running tarpit,
+// whose end is signalled through onTarpitDone.
+async function runCommandTraps(stream, cmd, ip, cfg, sessionState, exec, onTarpitDone) {
+    const label = exec ? 'SSH exec' : 'SSH';
+    const mode = exec ? { mode: 'exec' } : {};
+
+    // 1. Intercept download
+    const downloadRes = await handleDownloadCommand(cmd, ip);
+    if (downloadRes) {
+        await writeSSHOutput(stream, downloadRes.cliOutput);
+        storeDownloadInVFS(cmd, downloadRes.result, sessionState);
+        return { kind: 'download' };
+    }
+
+    // 2. Parse Virtual FS changes
+    parseFSCommand(cmd, sessionState);
+
+    // 2b. Intercept GZIP/ZIP bomb file reads (rationed; over the limits the read is answered normally)
+    if (isGzipBombTarget(cmd) && reserveSSHBomb(ip)) {
+        logger.warn(`${label} GZIP bomb triggered: ${sanitizeForLog(cmd)}`, { protocol: 'ssh', ip });
+        logEvent({ protocol: 'ssh', ip, command: cmd, ...mode, attack_type: 'ssh_gzip_bomb_triggered' });
+        reporter.report(ip, {
+            protocol: 'ssh',
+            port: cfg.port || 2222,
+            comment: `${label} backup read attempt -> GZIP bomb triggered: ${cmd}`,
+            categories: '22,18'
+        }).catch(() => {});
+
+        try {
+            await sendSSHBomb(stream);
+        } finally {
+            activeSSHBombs--;
+        }
+        if (!stream.destroyed && !stream.writableEnded) stream.write('\r\n');
+        return { kind: 'bomb' };
+    }
+
+    // 2c. Intercept SSH Command Tarpit
+    if (isTarpitCommand(cmd)) {
+        logger.warn(`${label} command tarpit triggered: ${sanitizeForLog(cmd)}`, { protocol: 'ssh', ip });
+        logEvent({ protocol: 'ssh', ip, command: cmd, ...mode, attack_type: 'ssh_command_tarpit_triggered' });
+        reporter.report(ip, {
+            protocol: 'ssh',
+            port: cfg.port || 2222,
+            comment: `${label} command tarpit triggered for command: "${cmd}"`,
+            categories: '22,18'
+        }).catch(() => {});
+
+        const cancelTarpit = traps.tarpitSSHCommand(stream, cmd, onTarpitDone);
+        return { kind: 'tarpit', cancelTarpit };
+    }
+
+    return null;
+}
+
 async function writeSSHOutput(stream, text) {
     if (!text) return;
     const formatted = text.replace(/\n/g, '\r\n');
-    
+
     // Simulate connection processing delay (jitter)
     await sleep(150, 400);
 
@@ -781,10 +990,11 @@ async function writeSSHOutput(stream, text) {
 }
 
 async function runFakeShell(stream, ip, cfg, sessionState) {
-    const hostname = cfg.fake_hostname || 'prod-server-01';
+    const hostname = hostProfile.hostname;
+    const isClosed = () => stream.destroyed || stream.writableEnded;
     stream.write(`Debian GNU/Linux 12 (bookworm)\r\n\r\n`);
     stream.write(`Last login: ${new Date(Date.now() - 86400000).toUTCString()} from 10.0.0.2\r\n`);
-    
+
     const printPrompt = () => {
         const displayCwd = sessionState.cwd === '/root' ? '~' : sessionState.cwd;
         stream.write(`root@${hostname}:${displayCwd}# `);
@@ -795,7 +1005,8 @@ async function runFakeShell(stream, ip, cfg, sessionState) {
     let buffer = '';
     let activeTarpit = null;
 
-    stream.on('data', async (data) => {
+    async function handleData(data) {
+        if (isClosed()) return;
         const chunk = data.toString();
 
         for (let i = 0; i < chunk.length; i++) {
@@ -841,79 +1052,14 @@ async function runFakeShell(stream, ip, cfg, sessionState) {
                 if (cmd) {
                     logEvent({ protocol: 'ssh', ip, command: cmd });
 
-                    // 1. Intercept download
-                    const downloadRes = await handleDownloadCommand(cmd, ip);
-                    if (downloadRes) {
-                        await writeSSHOutput(stream, downloadRes.cliOutput);
-                        try {
-                            const result = downloadRes.result;
-                            let filename = 'downloaded_file';
-                            const wgetMatch = cmd.match(/(?:wget)\s+.*?-O\s*(\S+)/i);
-                            const curlMatch = cmd.match(/(?:curl)\s+.*?-o\s*(\S+)/i);
-                            if (wgetMatch && wgetMatch[1]) {
-                                filename = path.basename(wgetMatch[1].replace(/['"]/g, ''));
-                            } else if (curlMatch && curlMatch[1]) {
-                                filename = path.basename(curlMatch[1].replace(/['"]/g, ''));
-                            } else {
-                                filename = result.filename;
-                            }
-                            const filePath = resolvePath(sessionState.cwd, filename);
-
-                            // Load actual content if it is a small text script (under 100KB, no null bytes)
-                            let content = '#!/bin/bash\n# Auto-generated wrapper\n';
-                            const savedPath = path.join(__dirname, '../logs/downloads', result.sha256);
-                            if (fs.existsSync(savedPath) && result.size < 100 * 1024) {
-                                const raw = fs.readFileSync(savedPath);
-                                if (!raw.includes(0)) { // No null bytes
-                                    content = raw.toString('utf8');
-                                }
-                            }
-                            sessionState.virtualFS.set(filePath, content);
-                        } catch (_) {}
+                    // 1-2c. Download, virtual FS, gzip bomb, command tarpit
+                    const trap = await runCommandTraps(stream, cmd, ip, cfg, sessionState, false, () => {
+                        activeTarpit = null;
                         printPrompt();
-                        continue;
-                    }
-
-                    // 2. Parse Virtual FS changes
-                    parseFSCommand(cmd, sessionState);
-
-                    // 2b. Intercept GZIP/ZIP bomb file reads
-                    if (isGzipBombTarget(cmd)) {
-                        logger.warn(`SSH GZIP bomb triggered: ${sanitizeForLog(cmd)}`, { protocol: 'ssh', ip });
-                        logEvent({ protocol: 'ssh', ip, command: cmd, attack_type: 'ssh_gzip_bomb_triggered' });
-                        reporter.report(ip, {
-                            protocol: 'ssh',
-                            port: cfg.port || 2222,
-                            comment: `SSH backup read attempt -> GZIP bomb triggered: ${cmd}`,
-                            categories: '22,18'
-                        }).catch(() => {});
-
-                        const chunk = crypto.randomBytes(65536);
-                        for (let c = 0; c < 150; c++) {
-                            if (stream.destroyed || stream.writableEnded) break;
-                            stream.write(chunk);
-                            await sleep(5, 15);
-                        }
-                        stream.write('\r\n');
-                        printPrompt();
-                        continue;
-                    }
-
-                    // 2c. Intercept SSH Command Tarpit
-                    if (isTarpitCommand(cmd)) {
-                        logger.warn(`SSH command tarpit triggered: ${sanitizeForLog(cmd)}`, { protocol: 'ssh', ip });
-                        logEvent({ protocol: 'ssh', ip, command: cmd, attack_type: 'ssh_command_tarpit_triggered' });
-                        reporter.report(ip, {
-                            protocol: 'ssh',
-                            port: cfg.port || 2222,
-                            comment: `SSH command tarpit triggered for command: "${cmd}"`,
-                            categories: '22,18'
-                        }).catch(() => {});
-
-                        activeTarpit = traps.tarpitSSHCommand(stream, cmd, () => {
-                            activeTarpit = null;
-                            printPrompt();
-                        });
+                    });
+                    if (trap) {
+                        if (trap.kind === 'tarpit') activeTarpit = trap.cancelTarpit;
+                        else printPrompt();
                         continue;
                     }
 
@@ -931,7 +1077,7 @@ async function runFakeShell(stream, ip, cfg, sessionState) {
                         const response = await ai.generate({
                             protocol: 'ssh',
                             attackerInput: `Command: ${cmd}`,
-                            context: { ip, hostname, port: cfg.port, fileContents: fsContext }
+                            context: { ip, hostname, port: cfg.port, fileContents: fsContext, isClosed }
                         });
 
                         await writeSSHOutput(stream, response);
@@ -948,6 +1094,23 @@ async function runFakeShell(stream, ip, cfg, sessionState) {
                 }
             }
         }
+    }
+
+    // Chunks are processed strictly one after another: a command awaiting the LLM
+    // must not interleave with the next packet (shared buffer, tarpit, prompt).
+    // Returning the chain lets callers await the processing of a chunk.
+    let chain = Promise.resolve();
+    let pendingBytes = 0;
+    stream.on('data', (data) => {
+        if (pendingBytes + data.length > MAX_PENDING_INPUT_BYTES) return chain; // drop excess input
+        pendingBytes += data.length;
+        chain = chain.then(() => {
+            pendingBytes -= data.length;
+            return handleData(data);
+        }).catch((err) => {
+            logger.error(`SSH shell error: ${err.message}`, { protocol: 'ssh', ip });
+        });
+        return chain;
     });
 
     stream.on('error', () => {});
@@ -958,82 +1121,18 @@ async function runFakeShell(stream, ip, cfg, sessionState) {
 async function handleExecCommand(stream, command, ip, cfg, sessionState) {
     command = (command || '').substring(0, 4096);
     logEvent({ protocol: 'ssh', ip, command, mode: 'exec' });
+    const isClosed = () => stream.destroyed || stream.writableEnded;
 
-    // 1. Intercept download
-    const downloadRes = await handleDownloadCommand(command, ip);
-    if (downloadRes) {
-        await writeSSHOutput(stream, downloadRes.cliOutput);
-        try {
-            const result = downloadRes.result;
-            let filename = 'downloaded_file';
-            const wgetMatch = command.match(/(?:wget)\s+.*?-O\s*(\S+)/i);
-            const curlMatch = command.match(/(?:curl)\s+.*?-o\s*(\S+)/i);
-            if (wgetMatch && wgetMatch[1]) {
-                filename = path.basename(wgetMatch[1].replace(/['"]/g, ''));
-            } else if (curlMatch && curlMatch[1]) {
-                filename = path.basename(curlMatch[1].replace(/['"]/g, ''));
-            } else {
-                filename = result.filename;
-            }
-            const filePath = resolvePath(sessionState.cwd, filename);
-
-            // Load actual content if it is a small text script (under 100KB, no null bytes)
-            let content = '#!/bin/bash\n# Auto-generated wrapper\n';
-            const savedPath = path.join(__dirname, '../logs/downloads', result.sha256);
-            if (fs.existsSync(savedPath) && result.size < 100 * 1024) {
-                const raw = fs.readFileSync(savedPath);
-                if (!raw.includes(0)) { // No null bytes
-                    content = raw.toString('utf8');
-                }
-            }
-            sessionState.virtualFS.set(filePath, content);
-        } catch (_) {}
+    // 1-2c. Download, virtual FS, gzip bomb, command tarpit
+    const trap = await runCommandTraps(stream, command, ip, cfg, sessionState, true, () => {
         stream.exit(0);
         stream.end();
-        return;
-    }
-
-    // 2. Parse Virtual FS changes
-    parseFSCommand(command, sessionState);
-
-    // 2b. Intercept GZIP/ZIP bomb file reads
-    if (isGzipBombTarget(command)) {
-        logger.warn(`SSH exec GZIP bomb triggered: ${sanitizeForLog(command)}`, { protocol: 'ssh', ip });
-        logEvent({ protocol: 'ssh', ip, command, mode: 'exec', attack_type: 'ssh_gzip_bomb_triggered' });
-        reporter.report(ip, {
-            protocol: 'ssh',
-            port: cfg.port || 2222,
-            comment: `SSH exec backup read attempt -> GZIP bomb triggered: ${command}`,
-            categories: '22,18'
-        }).catch(() => {});
-
-        const chunk = crypto.randomBytes(65536);
-        for (let c = 0; c < 150; c++) {
-            if (stream.destroyed || stream.writableEnded) break;
-            stream.write(chunk);
-            await sleep(5, 15);
-        }
-        stream.write('\r\n');
-        stream.exit(0);
-        stream.end();
-        return;
-    }
-
-    // 2c. Intercept SSH Command Tarpit in exec
-    if (isTarpitCommand(command)) {
-        logger.warn(`SSH exec command tarpit triggered: ${sanitizeForLog(command)}`, { protocol: 'ssh', ip });
-        logEvent({ protocol: 'ssh', ip, command, mode: 'exec', attack_type: 'ssh_command_tarpit_triggered' });
-        reporter.report(ip, {
-            protocol: 'ssh',
-            port: cfg.port || 2222,
-            comment: `SSH exec command tarpit triggered for command: "${command}"`,
-            categories: '22,18'
-        }).catch(() => {});
-
-        traps.tarpitSSHCommand(stream, command, () => {
+    });
+    if (trap) {
+        if (trap.kind !== 'tarpit') {
             stream.exit(0);
             stream.end();
-        });
+        }
         return;
     }
 
@@ -1058,7 +1157,7 @@ async function handleExecCommand(stream, command, ip, cfg, sessionState) {
     const response = await ai.generate({
         protocol: 'ssh',
         attackerInput: `Non-interactive exec command: ${command}`,
-        context: { ip, port: cfg.port, fileContents: fsContext }
+        context: { ip, port: cfg.port, fileContents: fsContext, isClosed }
     });
 
     await writeSSHOutput(stream, response);
@@ -1121,4 +1220,4 @@ function resetSSHRateLimits() {
     SSH_CONNECTION_COUNTS.clear();
 }
 
-module.exports = { start, getCanaryResponse, loadHoneyFS, HONEYFS_DIR, getReferencedFiles, runFakeShell, resetSSHRateLimits, handleExecCommand, getStaticSSHResponse, getDatasetResponse };
+module.exports = { start, getCanaryResponse, loadHoneyFS, HONEYFS_DIR, runFakeShell, resetSSHRateLimits, handleExecCommand, getStaticSSHResponse, getDatasetResponse };

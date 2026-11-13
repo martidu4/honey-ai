@@ -307,7 +307,7 @@
   {
     "trigger": "last",
     "type": "exact",
-    "response": "root     pts/0        10.0.0.2         ${date_month} ${date_day} ${time5}   still logged in\nroot     pts/0        10.0.0.2         ${date_month} ${date_day_prev} 14:23 - 16:45  (02:22)\nroot     pts/0        10.0.0.2         ${date_month} ${date_day_prev} 09:10 - 12:30  (03:20)\nreboot   system boot  6.1.0-18-amd64   ${date_month} 01 00:00   still running\n\nwtmp begins ${date_month} 01 00:00:01 2024"
+    "response": "root     pts/0        10.0.0.2         ${date_month} ${date_day} ${time5}   still logged in\nroot     pts/0        10.0.0.2         ${date_month} ${date_day_prev} 14:23 - 16:45  (02:22)\nroot     pts/0        10.0.0.2         ${date_month} ${date_day_prev} 09:10 - 12:30  (03:20)\nreboot   system boot  6.1.0-18-amd64   ${boot_date}   still running\n\nwtmp begins ${boot_date}:01 ${boot_year}"
   },
   {
     "trigger": "history",
