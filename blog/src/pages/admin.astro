@@ -30,17 +30,16 @@ export const prerender = true;
   <label for="u">Username</label>
   <input type="text" id="u" placeholder="admin" autocomplete="off">
   <label for="p">Password</label>
-  <input type="password" id="p" placeholder="••••••••" onkeydown="if(event.key==='Enter')attempt()">
-  <button id="btn" onclick="attempt()">Sign In</button>
+  <input type="password" id="p" placeholder="••••••••">
+  <button id="btn">Sign In</button>
   <p class="err" id="err">Invalid credentials. Access denied.</p>
   <p class="success" id="suc">✓ Authentication successful. Redirecting...</p>
   <p class="loading" id="load"><span class="spinner"></span>Verifying credentials...</p>
   <p class="powered">Powered by HoneyAI Admin v2.4.1</p>
 </div>
 <script>
-// Beacon on page load — attacker found admin page
-fetch('/api/trap',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:'/admin'})}).catch(()=>{});
-
+// No beacon on page load: anyone can be made to load a page. Only a submitted
+// login (user + password) is reported, see api/trap.js.
 let attempts = parseInt(sessionStorage.getItem('adm_att') || '0');
 
 function attempt(){
@@ -52,7 +51,9 @@ function attempt(){
   // Report every attempt with captured credentials
   fetch('/api/trap',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
     path:'/admin:login_attempt',
-    extra: `attempt=${attempts} user=${u} pass=${p}`
+    user: u,
+    pass: p,
+    action: `attempt=${attempts}`
   })}).catch(()=>{});
 
   document.getElementById('err').style.display='none';
@@ -67,7 +68,7 @@ function attempt(){
       document.getElementById('suc').style.display='block';
       fetch('/api/trap',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
         path:'/admin:login_success_fake',
-        extra: `user=${u} pass=${p} (TRAPPED — redirecting to fake dashboard)`
+        action: `user=${u} (TRAPPED — redirecting to fake dashboard)`
       })}).catch(()=>{});
       setTimeout(()=>{ window.location.href='/admin/dashboard'; },1800);
     } else {
@@ -76,6 +77,10 @@ function attempt(){
     }
   }, 1500 + Math.random()*1000);
 }
+
+// No inline handlers: the CSP does not allow 'unsafe-inline' scripts
+document.getElementById('btn').addEventListener('click', attempt);
+document.getElementById('p').addEventListener('keydown', (e) => { if (e.key === 'Enter') attempt(); });
 </script>
 </body>
 </html>

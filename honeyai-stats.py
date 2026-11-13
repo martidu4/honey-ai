@@ -32,6 +32,13 @@ CVE_MAP = {
     "/config": {"cve": "CWE-200", "mitre": "T1552", "tactic": "Credential Access"},
 }
 
+# Attacker-controlled strings end up in the LLM prompt and on the public blog:
+# strip HTML-significant and control characters so nothing can render as markup.
+_UNSAFE_CHARS = re.compile(r'[<>"\'&\x00-\x1f\x7f]')
+
+def clean(value):
+    return _UNSAFE_CHARS.sub('', str(value))
+
 def load_events(events_path):
     if not os.path.exists(events_path):
         return []
@@ -184,7 +191,7 @@ def main():
         if proto != 'ssh':
             p_clear = e.get('password')
             if p_clear and p_clear != '(key)':
-                other_passwords.append(str(p_clear))
+                other_passwords.append(clean(p_clear))
 
         if proto == 'ssh':
             ssh_connections += 1
@@ -193,10 +200,14 @@ def main():
             # Auth attempts
             if 'username' in e and ('password' in e or 'password_hash' in e or 'auth_method' in e):
                 ssh_logins += 1
-                u = e.get('username', '')
+                u = clean(e.get('username', ''))
                 p = e.get('password')
+                if p is not None:
+                    p = clean(p)
                 p_hash = e.get('password_hash')
-                auth_method = e.get('auth_method', 'password')
+                if p_hash:
+                    p_hash = clean(p_hash)
+                auth_method = clean(e.get('auth_method', 'password'))
                 
                 if p is not None:
                     if p and p != '(key)':
@@ -212,7 +223,7 @@ def main():
             
             # Commands executed
             if 'command' in e:
-                cmd = e.get('command')
+                cmd = clean(e.get('command') or '')
                 if cmd:
                     ssh_commands.append(cmd)
                     tty_counts[cmd] += 1
@@ -226,7 +237,7 @@ def main():
             galah_requests += 1
             galah_ips.add(ip)
             
-            path = e.get('path', '')
+            path = clean(e.get('path') or '')
             if path:
                 galah_paths.append(path)
                 path_counts[path] += 1
@@ -245,7 +256,7 @@ def main():
                         mitre_tactics[info["tactic"]] += 1
                         break
                         
-            agent = e.get('user_agent')
+            agent = clean(e.get('user_agent') or '')
             if agent:
                 galah_agents.append(agent)
                 
@@ -257,7 +268,7 @@ def main():
                 backfire_ports_tally[port] += 1
             backfire_targets.append({
                 "ip": ip,
-                "rdns": e.get('reverse_dns', ''),
+                "rdns": clean(e.get('reverse_dns') or ''),
                 "ports": open_ports,
                 "time": time_str
             })
@@ -268,7 +279,7 @@ def main():
 
             # Treat TCP inputs as commands/activity
             if 'input' in e:
-                inp = e.get('input')
+                inp = clean(e.get('input') or '')
                 if inp:
                     oc_commands.append(f"[{proto}] {inp}")
 
@@ -277,8 +288,8 @@ def main():
             mcp_ips.add(ip)
             oc_events += 1  # Also count in oc_events for backward compat
             oc_ips.add(ip)
-            tool = e.get('tool_name', '')
-            method = e.get('method', '')
+            tool = clean(e.get('tool_name') or '')
+            method = clean(e.get('method') or '')
             if tool:
                 mcp_tools_called.append(tool)
             elif method:
@@ -289,7 +300,7 @@ def main():
             mssql_ips.add(ip)
             oc_events += 1
             oc_ips.add(ip)
-            user = e.get('username', '')
+            user = clean(e.get('username') or '')
             if user:
                 mssql_credentials.append(user)
 
@@ -298,7 +309,7 @@ def main():
             snmp_ips.add(ip)
             oc_events += 1
             oc_ips.add(ip)
-            community = e.get('community', '')
+            community = clean(e.get('community') or '')
             if community:
                 snmp_communities.append(community)
 

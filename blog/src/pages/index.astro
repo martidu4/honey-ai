@@ -207,7 +207,7 @@ const totalUniqueIPs = allReports.reduce((s, r) => s + (r.data.cowrie_ips ?? 0) 
       </div>
     </div>
   </section>
-<script is:inline>
+<script>
 // Resolve country flags for top attacker IPs via ip-api.com (free, no key)
 (async () => {
   const flags = document.querySelectorAll('.ip-flag[data-ip]');

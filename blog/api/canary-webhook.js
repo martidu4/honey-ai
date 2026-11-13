@@ -3,7 +3,7 @@
 // Reports the attacker IP to 4 platforms + Telegram alert
 
 import crypto from 'node:crypto';
-import { reportToAllPlatforms, alertTelegram } from './_lib/report-all.js';
+import { reportToAllPlatforms, alertTelegram, esc } from './_lib/report-all.js';
 import { isReportableIp } from './_lib/client-ip.js';
 
 // This endpoint takes the attacker IP from the REQUEST BODY (src_ip) — that is
@@ -63,17 +63,11 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: true, logged: true, reported: false });
   }
 
-  // Report attacker IP to all 4 platforms
-  const detail = `Canarytoken ${tokenType} triggered — attacker used honeypot trap credentials`;
-  await reportToAllPlatforms(srcIp, `/canarytoken/${tokenType}`, ua, {
-    categories: '15,19,21',  // Hacking, Web Exploit, Unauthorized access
-    detail,
-  });
+  // Report attacker IP to all 4 platforms (fixed public text, see report-all.js)
+  await reportToAllPlatforms(srcIp, '15,19,21'); // Hacking, Bad Web Bot, Web App Attack
 
   // Alert Telegram. memo and awsKey come from the payload, so escape them:
   // alertTelegram sends parse_mode HTML.
-  const esc = (v) => String(v == null ? '' : v)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const extra = awsKey ? `🔑 AWS Key: <code>${esc(awsKey)}</code>` : '';
   await alertTelegram(srcIp, `/canarytoken/${tokenType}`, ua, {
     emoji: '🪤',

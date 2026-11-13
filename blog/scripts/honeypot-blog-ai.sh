@@ -6,15 +6,21 @@
 # =============================================================================
 set -euo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-source /opt/honeyai/scripts/.env
+# Paths are overridable from the environment; defaults are a generic install, see blog/README.md.
+SCRIPTS_DIR="${SCRIPTS_DIR:-/opt/honeyai/scripts}"
+ENV_FILE="${ENV_FILE:-${SCRIPTS_DIR}/.env}"
+source "$ENV_FILE"
 
 # === CONFIG ===
 TODAY="${TODAY:-$(date '+%Y-%m-%d')}"
-BLOG_DIR="/mnt/ssd/www/honeypot-blog"
+BLOG_DIR="${BLOG_DIR:-/mnt/ssd/www/honeypot-blog}"
 REPORT_FILE="${BLOG_DIR}/src/content/reports/${TODAY}.md"
-BLOG_FILE="${BLOG_DIR}/src/content/blog/${TODAY}.md"
-LOG="/opt/honeyai/scripts/honeypot-publish.log"
-OLLAMA_MODEL="qwen2.5:1.5b"
+BLOG_FILE="${BLOG_FILE:-${BLOG_DIR}/src/content/blog/${TODAY}.md}"
+LOG="${LOG:-${SCRIPTS_DIR}/honeypot-publish.log}"
+AI_MODEL="${AI_MODEL:-claude-haiku-5-5}"
+OLLAMA_MODEL="${OLLAMA_MODEL:-qwen2.5:1.5b}"  # fallback if the Claude API fails
+OLLAMA_URL="${OLLAMA_URL:-http://localhost:11434}"
+DRY="${DRY:-0}"  # DRY=1: skip daily summary cleanup and Vercel deploy (testing)
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] BLOG-AI: $1" >> "$LOG" 2>/dev/null || true; }
 
@@ -74,7 +80,7 @@ IDENTITY_LEAK_BLOCKED=$(get_val identity_leak_blocked)
 
 # Canary token details from IMAP reader
 CANARY_DETAILS="No canary tokens triggered"
-CANARY_JSON="/opt/honeyai/scripts/.canarytoken-triggers.json"
+CANARY_JSON="${CANARY_JSON:-${SCRIPTS_DIR}/.canarytoken-triggers.json}"
 if [[ -f "$CANARY_JSON" ]] && [[ "${CANARY_TRIGGERS:-0}" -gt 0 ]]; then
     export CANARY_JSON
     CANARY_DETAILS=$(python3 <<'CANARY_PY'
@@ -102,7 +108,7 @@ TOTAL_EVENTS=$((${COWRIE_CONN:-0} + ${OC_EVENTS:-0} + ${GALAH_REQ:-0}))
 # === Malware capture data ===
 MALWARE_SUMMARY="No malware captured today"
 MALWARE_COUNT=0
-MALWARE_FILE="/opt/honeyai/scripts/.malware-daily-summary"
+MALWARE_FILE="${SCRIPTS_DIR}/.malware-daily-summary"
 if [[ -f "$MALWARE_FILE" ]]; then
     MALWARE_COUNT=$(wc -l < "$MALWARE_FILE")
     MALWARE_DETAILS=$(cat "$MALWARE_FILE" | head -5)
@@ -111,96 +117,54 @@ fi
 
 # === Endlessh tarpit data ===
 ENDLESSH_SUMMARY="No tarpit data"
-E_FILE="/opt/honeyai/scripts/.endlessh-daily-summary"
+E_FILE="${SCRIPTS_DIR}/.endlessh-daily-summary"
 [[ -f "$E_FILE" ]] && { IFS="|" read -r E_TRAPPED E_IPS E_TIME < "$E_FILE"; ENDLESSH_SUMMARY="Trapped $E_TRAPPED connections from $E_IPS IPs, wasted $E_TIME"; }
 
 # === GeoIP country data ===
 GEOIP_DATA="No GeoIP data"
-[[ -f /opt/honeyai/scripts/.geoip-daily-summary ]] && GEOIP_DATA=$(cat /opt/honeyai/scripts/.geoip-daily-summary)
+[[ -f "${SCRIPTS_DIR}/.geoip-daily-summary" ]] && GEOIP_DATA=$(cat "${SCRIPTS_DIR}/.geoip-daily-summary")
 
 # === TTY attacker commands ===
 TTY_DATA="No TTY sessions"
-[[ -f /opt/honeyai/scripts/.tty-daily-summary ]] && TTY_DATA=$(cat /opt/honeyai/scripts/.tty-daily-summary)
+[[ -f "${SCRIPTS_DIR}/.tty-daily-summary" ]] && TTY_DATA=$(cat "${SCRIPTS_DIR}/.tty-daily-summary")
 
-# === Build prompt ===
+# === Truncate long data fields to prevent prompt bloat ===
+# (SSH keys in top_commands can be 500+ chars alone)
+truncate_field() { local val="$1"; local max="${2:-200}"; [[ ${#val} -gt $max ]] && echo "${val:0:$max}..." || echo "$val"; }
+TOP_IPS=$(truncate_field "$TOP_IPS" 200)
+TOP_PASS=$(truncate_field "$TOP_PASS" 200)
+GALAH_PATHS=$(truncate_field "$GALAH_PATHS" 200)
+TTY_DATA=$(truncate_field "$TTY_DATA" 300)
+GEOIP_DATA=$(truncate_field "$GEOIP_DATA" 300)
+CANARY_DETAILS=$(truncate_field "$CANARY_DETAILS" 200)
+MALWARE_SUMMARY=$(truncate_field "$MALWARE_SUMMARY" 200)
+ENDLESSH_SUMMARY=$(truncate_field "$ENDLESSH_SUMMARY" 200)
+BACKFIRE_TARGETS=$(truncate_field "$BACKFIRE_TARGETS" 200)
+MCP_TOOLS=$(truncate_field "${MCP_TOOLS:-}" 200)
+# Remove Suricata sigs/cats arrays (too verbose for prompt, just use alert counts)
+SURI_SIGS=""
+SURI_CATS=""
+
+
 PROMPT=$(cat << 'PROMPTEOF'
-You are a cybersecurity threat intelligence analyst writing a daily blog post for honey-ai.dev — a public threat intel feed from a Raspberry Pi 5 honeypot lab running HoneyAI in Spain.
+Cybersecurity analyst writing daily threat blog for honey-ai.dev (Raspberry Pi 5 honeypot, Spain). Write 400-600 word analysis for DATE_PLACEHOLDER. English, factual, ## headers. No YAML frontmatter.
 
-Write a concise, engaging SEO blog analysis (400-600 words) for DATE_PLACEHOLDER. Use a professional but accessible tone. Write in English only.
+Data: SSH COWRIE_CONN_PH conn/COWRIE_LOGINS_PH logins/COWRIE_CMDS_PH cmds/COWRIE_IPS_PH IPs. Multi-protocol(FTP/Telnet/SMTP/MySQL/Redis/Git/VNC/RDP): OC_EVENTS_PH events/OC_IPS_PH IPs. HTTP: GALAH_REQ_PH req/GALAH_IPS_PH IPs. Suricata IDS: SURI_ALERTS_PH alerts/SURI_IPS_PH IPs. Severity: SEVERITY_PH. Total ~TOTAL_IPS_PH attackers. AbuseIPDB: ABUSE_PH reported.
+Top IPs: TOP_IPS_PH
+Top passwords: TOP_PASS_PH
+HTTP paths: GALAH_PATHS_PH
+GeoIP: GEOIP_PH
+Tarpit: ENDLESSH_PH
+Malware: MALWARE_PH
+Canarytokens: CANARY_PH triggers. CANARY_DETAILS_PH
+Backfire scans: BACKFIRE_SCANS_PH scans/BACKFIRE_IPS_PH open. Targets: BACKFIRE_TARGETS_PH
+MCP trap: MCP_REQ_PH req/MCP_IPS_PH IPs. Tools: MCP_TOOLS_PH
+MSSQL: MSSQL_EVENTS_PH/MSSQL_IPS_PH. SNMP: SNMP_EVENTS_PH/SNMP_IPS_PH. Portscans: PORTSCAN_EVENTS_PH/PORTSCAN_IPS_PH.
+AI defense: PROMPT_INJECTION_PH injection blocked, IDENTITY_LEAK_PH leak blocked.
+TTY commands: TTY_PH
 
-Today's data:
-- HoneyAI SSH service: COWRIE_CONN_PH connections, COWRIE_LOGINS_PH login attempts, COWRIE_CMDS_PH commands executed, COWRIE_IPS_PH unique IPs
-- HoneyAI multi-protocol decoy services (FTP/Telnet/SMTP/MySQL/Redis/Git/VNC/RDP): OC_EVENTS_PH events, OC_IPS_PH IPs
-- HoneyAI HTTP web service: GALAH_REQ_PH requests, GALAH_IPS_PH IPs
-- HoneyAI SSH tarpit service: ENDLESSH_PH
-- HoneyAI Operation Spine (Reverse port scans back to attackers): BACKFIRE_SCANS_PH scans, BACKFIRE_IPS_PH hosts with open ports. Target list and open ports: BACKFIRE_TARGETS_PH
-- MCP decoy server (AI agent trap): MCP_REQ_PH requests from MCP_IPS_PH IPs. Tools attempted: MCP_TOOLS_PH
-- MSSQL honeypot: MSSQL_EVENTS_PH events from MSSQL_IPS_PH IPs
-- SNMP honeypot: SNMP_EVENTS_PH events from SNMP_IPS_PH IPs
-- Incoming portscans detected: PORTSCAN_EVENTS_PH events from PORTSCAN_IPS_PH IPs
-- AI defense: PROMPT_INJECTION_PH prompt injection attempts blocked, IDENTITY_LEAK_PH identity leak attempts blocked
-- Network IDS (Suricata) alerts: SURI_ALERTS_PH alerts from SURI_IPS_PH unique IPs
-- Top IDS signatures/threats detected: SURI_SIGS_PH
-- Threat categories: SURI_CATS_PH
-- Severity: SEVERITY_PH
-- Total unique attackers: ~TOTAL_IPS_PH
-- IPs reported to AbuseIPDB: ABUSE_PH
-- Top attacker IPs: TOP_IPS_PH
-- Top passwords tried: TOP_PASS_PH
-- Top HTTP paths scanned: GALAH_PATHS_PH
-- Canarytoken triggers (fake AWS keys/SSH keys used by attackers): CANARY_PH
-- Canary token trigger details: CANARY_DETAILS_PH
-- Malware samples downloaded by attackers via SSH: MALWARE_PH
-- Attacker countries (GeoIP): GEOIP_PH
-- Attacker commands from TTY sessions: TTY_PH
-
-Write these sections with ## headers:
-
-## Threat Landscape Overview
-Brief summary of activity level and severity.
-
-## Geographic Analysis
-Analyze where attacks originate using the GeoIP data (GEOIP_PH). Highlight interesting country patterns.
-
-## SSH Brute Force Analysis
-Attack patterns, password trends, post-auth commands.
-
-## Post-Exploitation Behavior
-If TTY data shows attacker commands (TTY_PH), analyze what attackers did after gaining access. What were they looking for? This is real attacker behavior captured live.
-
-## Web Scanner Activity
-HTTP scanning patterns. What are attackers looking for?
-
-## Network IDS Alerts & Scan Intelligence
-Analyze the network-level intrusion detection alerts from Suricata (SURI_ALERTS_PH alerts from SURI_IPS_PH unique IPs). Discuss the specific signatures (SURI_SIGS_PH) and categories (SURI_CATS_PH) triggered. What types of exploits or vulnerability scans were detected? Also analyze the results of the reverse port-scans (Operation Spine) performed back to the attackers (BACKFIRE_SCANS_PH scans, BACKFIRE_IPS_PH hosts with open ports: BACKFIRE_TARGETS_PH). What services (like SSH, HTTP, or Telnet) did they have open, and what does this reveal about them?
-
-## Malware Captures
-If attackers downloaded malware (MALWARE_PH), analyze the types captured. Link to VirusTotal for each hash. This proves attackers are deploying real payloads via SSH.
-
-## SSH Tarpit
-If the tarpit was active (ENDLESSH_PH), report how many attackers were trapped and time wasted. This is active defense — consuming attacker resources.
-
-## Canarytoken Alerts
-If any canarytokens were triggered (CANARY_PH > 0), highlight that attackers used fake credentials planted in the honeypot.
-
-## MCP Agent Trap Activity
-If MCP data shows activity (MCP_REQ_PH > 0), describe how compromised AI agents or automated tools attempted to extract credentials or execute commands via the MCP decoy server. This is a novel attack vector targeting AI coding assistants and automated pipelines. Mention which tools were attempted (MCP_TOOLS_PH). If MCP_REQ_PH is 0, write "No MCP activity detected today."
-
-## Portscan Intelligence
-If incoming portscans were detected (PORTSCAN_EVENTS_PH > 0), analyze the scanning patterns from PORTSCAN_IPS_PH unique IPs. What ports were targeted? This reveals what services attackers are looking for on the network. If PORTSCAN_EVENTS_PH is 0, write "No portscan activity detected today."
-
-## AI Defense Stats
-Report on the AI engine's self-defense: PROMPT_INJECTION_PH prompt injection attempts were blocked (attackers trying to manipulate the AI's behavior), and IDENTITY_LEAK_PH identity leak attempts were blocked (the AI almost revealed it was a honeypot but was caught). If both are 0, write "No AI defense events today."
-
-## Community Defense
-All IPs shared with AbuseIPDB, AlienVault OTX, Blocklist.de, and SANS DShield. Malware hashes submitted to VirusTotal and OTX.
-
-Rules:
-- Only use provided numbers, do NOT invent data
-- No marketing language
-- Keep factual and analytical
-- End with brief note about HoneyAI infrastructure (Raspberry Pi 5, Spain, open-source)
-- Do NOT include the frontmatter/YAML header, only the markdown body
+Sections (skip if data=0): Threat Overview, Geographic Analysis, SSH Brute Force, Post-Exploitation, Web Scanning, IDS & Scan Intel, Malware, Tarpit, Canarytokens, MCP Trap, Portscans, AI Defense, Community Defense.
+Rules: use only provided numbers, no invented data, end with Pi5/Spain/open-source note.
 PROMPTEOF
 )
 
@@ -245,24 +209,50 @@ PROMPT="${PROMPT//PORTSCAN_IPS_PH/$PORTSCAN_IPS_COUNT}"
 PROMPT="${PROMPT//PROMPT_INJECTION_PH/$PROMPT_INJECTION_BLOCKED}"
 PROMPT="${PROMPT//IDENTITY_LEAK_PH/$IDENTITY_LEAK_BLOCKED}"
 
-# === Call Ollama on Debian ===
-log "Sending prompt to Ollama (${OLLAMA_MODEL})..."
+# Write prompt to temp file to avoid bash expansion issues with special chars ($, >>, quotes)
+PROMPT_TMP=$(mktemp)
+JSON_TMP=$(mktemp)
+printf '%s' "$PROMPT" > "$PROMPT_TMP"
 
-JSON_PAYLOAD=$(python3 -c "
+# === Call Claude (Anthropic API, key in .env); if it fails, Ollama on Debian ===
+log "Sending prompt to Claude (${AI_MODEL})..."
+python3 - "$PROMPT_TMP" "$JSON_TMP" "$AI_MODEL" << 'JSONEOF'
 import json, sys
-prompt = sys.stdin.read()
-print(json.dumps({
-    'model': '${OLLAMA_MODEL}',
-    'prompt': prompt,
-    'stream': False,
-    'options': {'temperature': 0.7, 'num_predict': 1500}
-}))
-" <<< "$PROMPT")
+json.dump({'model': sys.argv[3], 'max_tokens': 4000, 'output_config': {'effort': 'low'},
+           'messages': [{'role': 'user', 'content': open(sys.argv[1]).read()}]}, open(sys.argv[2], 'w'))
+JSONEOF
+RESP=$(curl -s --max-time 180 https://api.anthropic.com/v1/messages \
+    -H "x-api-key: ${ANTHROPIC_API_KEY:-}" -H "anthropic-version: 2023-06-01" -H "content-type: application/json" \
+    -d @"$JSON_TMP" 2>/dev/null) || RESP=""
+AI_CONTENT=$(printf '%s' "$RESP" | python3 -c "
+import sys, json
+try:
+    d = json.load(sys.stdin)
+    if d.get('stop_reason') != 'refusal':
+        print(''.join(b.get('text', '') for b in d.get('content', []) if b.get('type') == 'text'))
+except Exception:
+    pass
+" 2>/dev/null) || AI_CONTENT=""
+
+if [[ ${#AI_CONTENT} -lt 200 ]]; then
+log "Claude failed (${RESP:0:200}) — fallback to Ollama (${OLLAMA_MODEL})"
+AI_MODEL="$OLLAMA_MODEL"
+python3 - "$PROMPT_TMP" "$JSON_TMP" "${OLLAMA_MODEL}" << 'JSONEOF'
+import json, sys
+prompt = open(sys.argv[1]).read()
+with open(sys.argv[2], 'w') as f:
+    json.dump({
+        'model': sys.argv[3],
+        'prompt': prompt,
+        'stream': False,
+        'options': {'temperature': 0.7, 'num_predict': 1500}
+    }, f)
+JSONEOF
 
 AI_CONTENT=$(curl -s --max-time 180 \
     -H "Content-Type: application/json" \
-    -d "$JSON_PAYLOAD" \
-    "http://localhost:11434/api/generate" 2>/dev/null \
+    -d @"$JSON_TMP" \
+    "${OLLAMA_URL}/api/generate" 2>/dev/null \
     | python3 -c "
 import sys, json
 try:
@@ -271,6 +261,8 @@ try:
 except:
     print('')
 " 2>/dev/null) || AI_CONTENT=""
+fi
+rm -f "$PROMPT_TMP" "$JSON_TMP"
 
 if [[ -z "$AI_CONTENT" || ${#AI_CONTENT} -lt 200 ]]; then
     log "ERROR: AI generation failed or too short (${#AI_CONTENT} chars)"
@@ -325,7 +317,17 @@ if len(infra_notes) > 1:
     for match in infra_notes[1:]:
         content = content[:match.start()] + content[match.end():]
 
-# 6. Clean up excessive blank lines
+# 6. Neutralise raw HTML outside code (fenced blocks and inline spans render
+#    literally anyway). The model can be steered by attacker data (UA, paths,
+#    passwords) into emitting <script> or <img onerror>, so never let it through.
+# (\x60 = backtick, written escaped so bash does not see it inside $(...))
+parts = re.split(r"(\x60{3}[\s\S]*?(?:\x60{3}|\Z)|\x60[^\x60\n]+\x60)", content)
+content = "".join(
+    part if i % 2 else part.replace("<", "&lt;").replace(">", "&gt;")
+    for i, part in enumerate(parts)
+)
+
+# 7. Clean up excessive blank lines
 content = re.sub(r"\n{4,}", "\n\n\n", content)
 content = content.strip()
 
@@ -369,6 +371,8 @@ TAGS="\"ssh-brute-force\", \"honeypot\""
 [[ ${PORTSCAN_EVENTS_COUNT:-0} -gt 0 ]] && TAGS="${TAGS}, \"portscan-detection\""
 TAGS="${TAGS}, \"threat-intelligence\""
 # === Write blog post ===
+[[ "$AI_MODEL" == claude-* ]] && AI_WHERE="via the Anthropic API for the Raspberry Pi 5 honeypot lab" \
+    || AI_WHERE="running locally on the Raspberry Pi 5 honeypot lab"
 cat > "$BLOG_FILE" << MDEOF
 ---
 title: "${TITLE}"
@@ -378,7 +382,7 @@ severity: ${SEVERITY}
 tags: [${TAGS}]
 total_ips: ${TOTAL_IPS}
 total_events: ${TOTAL_EVENTS}
-ai_model: "${OLLAMA_MODEL}"
+ai_model: "${AI_MODEL}"
 malware_captured: ${MALWARE_COUNT:-0}
 report_date: "${TODAY}"
 ---
@@ -387,14 +391,19 @@ ${AI_CONTENT}
 
 ---
 
-*This analysis was generated by ${OLLAMA_MODEL} running locally on the Raspberry Pi 5 honeypot lab. All data comes from real attacks captured in the last 24 hours by HoneyAI. View the [raw data report](/reports/${TODAY}) for complete metrics.*
+*This analysis was generated by ${AI_MODEL} ${AI_WHERE}. All data comes from real attacks captured in the last 24 hours by HoneyAI. View the [raw data report](/reports/${TODAY}) for complete metrics.*
 MDEOF
 
 log "Blog post written: ${BLOG_FILE}"
 
+if [[ "$DRY" == 1 ]]; then
+    log "DRY=1: skipping summary cleanup and Vercel deploy"
+    exit 0
+fi
+
 # Clean up daily summary files (they'll be regenerated tomorrow)
-rm -f /opt/honeyai/scripts/.malware-daily-summary 2>/dev/null
-rm -f /opt/honeyai/scripts/.endlessh-daily-summary 2>/dev/null
+rm -f "$MALWARE_FILE" 2>/dev/null
+rm -f "$E_FILE" 2>/dev/null
 
 # === Deploy to Vercel ===
 cd "$BLOG_DIR"

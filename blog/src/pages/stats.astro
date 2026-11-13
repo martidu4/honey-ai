@@ -1,18 +1,30 @@
 ---
 import BaseLayout from '../layouts/BaseLayout.astro';
 import { getCollection } from 'astro:content';
+import countryStats from '../data/country-stats.json';
 
 const reports = (await getCollection('reports'))
   .sort((a, b) => new Date(b.data.date).getTime() - new Date(a.data.date).getTime())
-  .slice(0, 14); // últimos 14 días
+  .slice(0, 30);
 
-// Preparar datos para los charts
+// Report-based chart data (existing)
 const chartDates   = reports.map(r => r.data.date).reverse();
 const chartSSH     = reports.map(r => r.data.cowrie_connections).reverse();
 const chartIPs     = reports.map(r => r.data.cowrie_ips).reverse();
 const chartLogins  = reports.map(r => r.data.cowrie_logins).reverse();
 
-// Top passwords acumuladas
+const totalConns   = reports.reduce((s, r) => s + (r.data.cowrie_connections || 0), 0);
+const totalLogins  = reports.reduce((s, r) => s + (r.data.cowrie_logins || 0), 0);
+const totalCmds    = reports.reduce((s, r) => s + (r.data.cowrie_commands || 0), 0);
+const totalGalahReqs = reports.reduce((s, r) => s + (r.data.galah_requests || 0), 0);
+
+// Severity colors for bar charts
+const severityColors: Record<string, string> = {
+  quiet: '#334155', low: '#22d3ee', medium: '#f59e0b', high: '#f97316', critical: '#ef4444',
+};
+const barColors = reports.map(r => severityColors[r.data.severity] || '#334155').reverse();
+
+// Top passwords accumulated
 const passCount: Record<string, number> = {};
 for (const r of reports) {
   for (const pw of (r.data.top_passwords || [])) {
@@ -21,37 +33,10 @@ for (const r of reports) {
 }
 const topPasswords = Object.entries(passCount).sort((a,b) => b[1]-a[1]).slice(0,10);
 
-// Totales
-const totalConns   = reports.reduce((s, r) => s + (r.data.cowrie_connections || 0), 0);
-const totalLogins  = reports.reduce((s, r) => s + (r.data.cowrie_logins || 0), 0);
-const totalCmds    = reports.reduce((s, r) => s + (r.data.cowrie_commands || 0), 0);
-const uniqueIPs    = new Set(reports.flatMap(r => r.data.top_ips || [])).size;
+// Galah
+const chartGalah = reports.map(r => r.data.galah_requests || 0).reverse();
 
-// Severidad por día
-const severityColors: Record<string, string> = {
-  quiet:    '#334155',
-  low:      '#22d3ee',
-  medium:   '#f59e0b',
-  high:     '#f97316',
-  critical: '#ef4444',
-};
-const barColors = reports.map(r => severityColors[r.data.severity] || '#334155').reverse();
-
-const jsonDates    = JSON.stringify(chartDates);
-const jsonSSH      = JSON.stringify(chartSSH);
-const jsonLogins   = JSON.stringify(chartLogins);
-const jsonIPs      = JSON.stringify(chartIPs);
-const jsonColors   = JSON.stringify(barColors);
-const jsonPassLabels = JSON.stringify(topPasswords.map(([pw]) => pw || '(empty)'));
-const jsonPassData   = JSON.stringify(topPasswords.map(([,n]) => n));
-
-// Galah data
-const totalGalahReqs = reports.reduce((s, r) => s + (r.data.galah_requests || 0), 0);
-const totalGalahIPs  = new Set(reports.flatMap(r => r.data.galah_top_paths || [])).size; // proxy count
-const chartGalah     = reports.map(r => r.data.galah_requests || 0).reverse();
-const jsonGalah      = JSON.stringify(chartGalah);
-
-// Top paths acumulados de Galah
+// Top paths accumulated
 const pathCount: Record<string, number> = {};
 for (const r of reports) {
   for (const p of (r.data.galah_top_paths || [])) {
@@ -59,10 +44,8 @@ for (const r of reports) {
   }
 }
 const topPaths = Object.entries(pathCount).sort((a,b) => b[1]-a[1]).slice(0, 8);
-const jsonPathLabels = JSON.stringify(topPaths.map(([p]) => p));
-const jsonPathData   = JSON.stringify(topPaths.map(([,n]) => n));
 
-// Cowrie top commands (agregados)
+// Top commands accumulated
 const cmdCount: Record<string, number> = {};
 for (const r of reports) {
   for (const c of (r.data.top_commands || [])) {
@@ -70,14 +53,9 @@ for (const r of reports) {
   }
 }
 const topCommands = Object.entries(cmdCount).sort((a,b) => b[1]-a[1]).slice(0, 8);
-const jsonCmdLabels = JSON.stringify(topCommands.map(([c]) => c));
-const jsonCmdData   = JSON.stringify(topCommands.map(([,n]) => n));
 
-// Totales de Backfire
+// Backfire data
 const totalBackfireScans = reports.reduce((s, r) => s + (r.data.backfire_scans || 0), 0);
-const totalBackfireIPs   = reports.reduce((s, r) => s + (r.data.backfire_ips || 0), 0);
-
-// Top attacker open ports (agregados)
 const backfirePortCount: Record<string, number> = {};
 for (const r of reports) {
   for (const item of (r.data.backfire_ports_tally || [])) {
@@ -86,11 +64,43 @@ for (const r of reports) {
   }
 }
 const topBackfirePorts = Object.entries(backfirePortCount).sort((a,b) => b[1]-a[1]);
+
+// ─── Country stats from generated JSON ───────────────────────────────────────
+const cs = countryStats;
+const hasCountryStats = cs && cs.country_ranking && cs.country_ranking.length > 0;
+
+// Flag emoji lookup
+const FLAG_EMOJI: Record<string, string> = {
+  CN:'🇨🇳',US:'🇺🇸',RU:'🇷🇺',DE:'🇩🇪',NL:'🇳🇱',FR:'🇫🇷',GB:'🇬🇧',KR:'🇰🇷',IN:'🇮🇳',BR:'🇧🇷',
+  VN:'🇻🇳',PK:'🇵🇰',TW:'🇹🇼',JP:'🇯🇵',SG:'🇸🇬',VE:'🇻🇪',IR:'🇮🇷',BG:'🇧🇬',UA:'🇺🇦',HK:'🇭🇰',
+  PL:'🇵🇱',SE:'🇸🇪',BE:'🇧🇪',AR:'🇦🇷',MX:'🇲🇽',TH:'🇹🇭',ID:'🇮🇩',EG:'🇪🇬',ZA:'🇿🇦',CO:'🇨🇴',
+  CA:'🇨🇦',AU:'🇦🇺',ES:'🇪🇸',IT:'🇮🇹',PT:'🇵🇹',RO:'🇷🇴',CZ:'🇨🇿',MY:'🇲🇾',PH:'🇵🇭',BD:'🇧🇩',
+};
+
+// Serialize for client-side charts
+const jsonDates    = JSON.stringify(chartDates);
+const jsonSSH      = JSON.stringify(chartSSH);
+const jsonLogins   = JSON.stringify(chartLogins);
+const jsonIPs      = JSON.stringify(chartIPs);
+const jsonColors   = JSON.stringify(barColors);
+const jsonPassLabels = JSON.stringify(topPasswords.map(([pw]) => pw || '(empty)'));
+const jsonPassData   = JSON.stringify(topPasswords.map(([,n]) => n));
+const jsonGalah    = JSON.stringify(chartGalah);
+const jsonPathLabels = JSON.stringify(topPaths.map(([p]) => p));
+const jsonPathData   = JSON.stringify(topPaths.map(([,n]) => n));
+const jsonCmdLabels  = JSON.stringify(topCommands.map(([c]) => c));
+const jsonCmdData    = JSON.stringify(topCommands.map(([,n]) => n));
 const jsonBackfirePortLabels = JSON.stringify(topBackfirePorts.map(([port]) => `Port ${port}`));
 const jsonBackfirePortData   = JSON.stringify(topBackfirePorts.map(([,n]) => n));
+const jsonCountryStats = JSON.stringify(cs);
+
+// Chart data travels as a JSON data block (not executed, so no CSP hash needed)
+// instead of define:vars, which would emit an inline script. Escape '<' so
+// attacker-controlled labels can never close the <script> element.
+const statsData = JSON.stringify({ jsonDates, jsonSSH, jsonLogins, jsonIPs, jsonColors, jsonPassLabels, jsonPassData, jsonGalah, jsonPathLabels, jsonPathData, jsonCmdLabels, jsonCmdData, jsonBackfirePortLabels, jsonBackfirePortData, jsonCountryStats }).replace(/</g, '\\u003c');
 ---
 
-<BaseLayout title="Attack Stats — Honeypot Daily" description="Live statistics from the SSH honeypot network — connection trends, top attacker IPs, most used passwords.">
+<BaseLayout title="Attack Stats — HoneyAI Threat Intelligence" description="Live statistics from the HoneyAI honeypot — country leaderboards, protocol breakdown, attack trends, and hourly heatmaps.">
 
 <style>
   .stats-hero {
@@ -103,24 +113,24 @@ const jsonBackfirePortData   = JSON.stringify(topBackfirePorts.map(([,n]) => n))
 
   .kpi-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
     gap: 1rem;
     padding: 2rem 1rem;
-    max-width: 900px;
+    max-width: 1100px;
     margin: 0 auto;
   }
   .kpi {
-    background: var(--surface);
+    background: var(--bg2);
     border: 1px solid var(--border);
     border-radius: 10px;
     padding: 1.2rem 1rem;
     text-align: center;
   }
   .kpi .val {
-    font-size: 2rem;
+    font-size: 1.8rem;
     font-weight: 700;
-    font-family: 'JetBrains Mono', monospace;
-    color: var(--accent);
+    font-family: var(--mono);
+    color: var(--green);
     display: block;
   }
   .kpi .lbl {
@@ -129,6 +139,19 @@ const jsonBackfirePortData   = JSON.stringify(topBackfirePorts.map(([,n]) => n))
     text-transform: uppercase;
     letter-spacing: 0.05em;
     margin-top: 0.25rem;
+  }
+
+  .section-title {
+    font-size: 1.2rem;
+    font-weight: 600;
+    color: var(--text-bright);
+    padding: 2rem 1rem 0.5rem;
+    max-width: 1100px;
+    margin: 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    border-top: 1px solid var(--border);
   }
 
   .charts-grid {
@@ -142,7 +165,7 @@ const jsonBackfirePortData   = JSON.stringify(topBackfirePorts.map(([,n]) => n))
   @media (max-width: 720px) { .charts-grid { grid-template-columns: 1fr; } }
 
   .chart-card {
-    background: var(--surface);
+    background: var(--bg2);
     border: 1px solid var(--border);
     border-radius: 12px;
     padding: 1.5rem;
@@ -157,18 +180,165 @@ const jsonBackfirePortData   = JSON.stringify(topBackfirePorts.map(([,n]) => n))
   }
   .chart-card canvas { max-height: 280px; }
 
-  .powered {
-    text-align: center;
-    padding: 2rem 1rem;
-    color: var(--text-dim);
-    font-size: 0.75rem;
-    border-top: 1px solid var(--border);
+  /* ─── Country Leaderboard ─── */
+  .leaderboard {
+    max-width: 1100px;
+    margin: 0 auto;
+    padding: 0 1rem 2rem;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1.5rem;
   }
+  @media (max-width: 720px) { .leaderboard { grid-template-columns: 1fr; } }
+
+  .leaderboard-table {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .leaderboard-table h3 {
+    font-size: 0.8rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-dim);
+    padding: 1.2rem 1.5rem 0.8rem;
+    border-bottom: 1px solid var(--border);
+  }
+  .lb-row {
+    display: grid;
+    grid-template-columns: 2rem 1.5rem 1fr 5rem 4rem;
+    align-items: center;
+    padding: 0.6rem 1.5rem;
+    gap: 0.6rem;
+    border-bottom: 1px solid rgba(255,255,255,0.03);
+    transition: background 0.2s;
+  }
+  .lb-row:hover { background: rgba(0,255,136,0.03); }
+  .lb-rank {
+    font-family: var(--mono);
+    font-size: 0.75rem;
+    color: var(--text-dim);
+    text-align: center;
+  }
+  .lb-rank.top1 { color: #ffd700; font-weight: 700; }
+  .lb-rank.top2 { color: #c0c0c0; font-weight: 600; }
+  .lb-rank.top3 { color: #cd7f32; font-weight: 600; }
+  .lb-flag { font-size: 1.1rem; text-align: center; }
+  .lb-name { font-size: 0.85rem; color: var(--text); }
+  .lb-hits {
+    font-family: var(--mono);
+    font-size: 0.8rem;
+    color: var(--green);
+    text-align: right;
+  }
+  .lb-pct {
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    color: var(--text-dim);
+    text-align: right;
+  }
+  .lb-bar-bg {
+    grid-column: 1 / -1;
+    height: 3px;
+    background: rgba(255,255,255,0.03);
+    border-radius: 2px;
+    margin: 0 1.5rem;
+  }
+  .lb-bar-fill {
+    height: 100%;
+    border-radius: 2px;
+    background: linear-gradient(90deg, var(--green), var(--cyan));
+  }
+
+  /* ─── Heatmap ─── */
+  .heatmap-container {
+    max-width: 1100px;
+    margin: 0 auto;
+    padding: 0 1rem 2rem;
+  }
+  .heatmap-card {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1.5rem;
+  }
+  .heatmap-grid {
+    display: grid;
+    grid-template-columns: 2.5rem repeat(7, 1fr);
+    gap: 3px;
+    margin-top: 0.5rem;
+  }
+  .heatmap-label {
+    font-size: 0.65rem;
+    font-family: var(--mono);
+    color: var(--text-dim);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .heatmap-cell {
+    aspect-ratio: 1;
+    border-radius: 3px;
+    min-height: 18px;
+    transition: transform 0.15s;
+    cursor: default;
+    position: relative;
+  }
+  .heatmap-cell:hover { transform: scale(1.3); z-index: 2; }
+
+  /* ─── Repeat Offenders ─── */
+  .offenders-table {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    max-width: 1100px;
+    margin: 0 auto 2rem;
+    margin-left: auto; margin-right: auto;
+  }
+  .offenders-table h3 {
+    font-size: 0.8rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-dim);
+    padding: 1.2rem 1.5rem 0.8rem;
+    border-bottom: 1px solid var(--border);
+  }
+  .off-row {
+    display: grid;
+    grid-template-columns: 1.5rem 10rem 3rem 5rem 1fr 5rem;
+    align-items: center;
+    padding: 0.5rem 1.5rem;
+    gap: 0.6rem;
+    border-bottom: 1px solid rgba(255,255,255,0.03);
+    font-size: 0.8rem;
+  }
+  @media (max-width: 720px) {
+    .off-row { grid-template-columns: 1.5rem 8rem 3rem 4rem 1fr; }
+    .off-row .off-isp { display: none; }
+  }
+  .off-row:hover { background: rgba(0,255,136,0.03); }
+  .off-ip { font-family: var(--mono); color: var(--red); }
+  .off-days { font-family: var(--mono); color: var(--yellow); text-align: center; }
+  .off-hits { font-family: var(--mono); color: var(--green); text-align: right; }
+  .off-protos { display: flex; gap: 0.3rem; flex-wrap: wrap; }
+  .off-proto-tag {
+    font-size: 0.6rem;
+    padding: 0.1rem 0.4rem;
+    border-radius: 3px;
+    background: rgba(0,212,255,0.1);
+    color: var(--cyan);
+    font-family: var(--mono);
+    text-transform: uppercase;
+  }
+  .off-isp { font-size: 0.7rem; color: var(--text-dim); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
   .sensor-badge {
     display: inline-flex;
     align-items: center;
     gap: 0.4rem;
-    background: var(--surface);
+    background: var(--bg2);
     border: 1px solid var(--border);
     border-radius: 20px;
     padding: 0.25rem 0.8rem;
@@ -177,85 +347,204 @@ const jsonBackfirePortData   = JSON.stringify(topBackfirePorts.map(([,n]) => n))
     color: var(--text-dim);
   }
   .sensor-badge .dot { width: 6px; height: 6px; border-radius: 50%; background: #22c55e; animation: blink 1.5s ease-in-out infinite; }
+  @keyframes blink { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
+
+  .powered {
+    text-align: center;
+    padding: 2rem 1rem;
+    color: var(--text-dim);
+    font-size: 0.75rem;
+    border-top: 1px solid var(--border);
+  }
 </style>
 
 <div class="stats-hero">
   <h1>📊 Attack Statistics</h1>
-  <p>Last {reports.length} days of live threat data from the honeypot network — SSH, web probes, and credential stuffing attacks.</p>
+  <p>Live threat intelligence from the HoneyAI honeypot network — {cs?.summary?.total_countries || '?'} countries, {(cs?.summary?.total_events || 0).toLocaleString()} events across {cs?.summary?.total_days || '?'} days.</p>
   <div style="margin-top:1.2rem; max-width: 800px; margin-left: auto; margin-right: auto; display: flex; flex-wrap: wrap; justify-content: center; gap: 0.5rem;">
-    <span class="sensor-badge"><span class="dot"></span> SSH (22)</span>
-    <span class="sensor-badge"><span class="dot"></span> HTTP (80/443)</span>
-    <span class="sensor-badge"><span class="dot"></span> Tarpit (222)</span>
-    <span class="sensor-badge"><span class="dot"></span> FTP (21)</span>
-    <span class="sensor-badge"><span class="dot"></span> Telnet (23)</span>
-    <span class="sensor-badge"><span class="dot"></span> SMTP (25)</span>
-    <span class="sensor-badge"><span class="dot"></span> MySQL (3306)</span>
-    <span class="sensor-badge"><span class="dot"></span> Redis (6379)</span>
-    <span class="sensor-badge"><span class="dot"></span> Git (9418)</span>
-    <span class="sensor-badge"><span class="dot"></span> VNC (5900)</span>
-    <span class="sensor-badge"><span class="dot"></span> RDP (3389)</span>
+    {['SSH (22)','Telnet (23)','HTTP (80)','FTP (21)','SMTP (25)','MySQL (3306)','MSSQL (1433)','Redis (6379)','Git (9418)','VNC (5900)','RDP (3389)','SNMP (161)','MCP (8000)'].map(s => (
+      <span class="sensor-badge"><span class="dot"></span> {s}</span>
+    ))}
   </div>
 </div>
 
 <!-- KPI Cards -->
 <div class="kpi-grid">
   <div class="kpi">
-    <span class="val">{totalConns.toLocaleString()}</span>
-    <span class="lbl">SSH connections</span>
+    <span class="val">{(cs?.summary?.total_events || 0).toLocaleString()}</span>
+    <span class="lbl">Total Events</span>
   </div>
   <div class="kpi">
-    <span class="val">{totalLogins.toLocaleString()}</span>
-    <span class="lbl">Login attempts</span>
+    <span class="val">{(cs?.summary?.total_unique_ips || 0).toLocaleString()}</span>
+    <span class="lbl">Unique IPs</span>
   </div>
   <div class="kpi">
-    <span class="val">{totalCmds.toLocaleString()}</span>
-    <span class="lbl">Commands captured</span>
+    <span class="val">{cs?.summary?.total_countries || 0}</span>
+    <span class="lbl">Countries</span>
   </div>
   <div class="kpi">
-    <span class="val">{reports.length}</span>
-    <span class="lbl">Days monitored</span>
+    <span class="val">{cs?.summary?.total_days || 0}</span>
+    <span class="lbl">Days Monitored</span>
   </div>
-  {totalGalahReqs > 0 && (
-    <div class="kpi" style="border-color: rgba(167,139,250,0.4); background: rgba(167,139,250,0.05);">
-      <span class="val" style="color:#a78bfa">{totalGalahReqs.toLocaleString()}</span>
-      <span class="lbl">Web Hits</span>
-    </div>
-  )}
-  {totalBackfireScans > 0 && (
-    <div class="kpi" style="border-color: rgba(244,63,94,0.4); background: rgba(244,63,94,0.05);">
-      <span class="val" style="color:#f43f5e">{totalBackfireScans.toLocaleString()}</span>
-      <span class="lbl">Reverse Scans</span>
-    </div>
-  )}
+  <div class="kpi">
+    <span class="val">{(cs?.summary?.avg_daily_hits || 0).toLocaleString()}</span>
+    <span class="lbl">Avg Daily Hits</span>
+  </div>
+  <div class="kpi" style="border-color: rgba(239,68,68,0.3);">
+    <span class="val" style="color:var(--red)">{cs?.protocols?.length || 0}</span>
+    <span class="lbl">Protocols</span>
+  </div>
 </div>
 
-<!-- Charts -->
+<!-- ═══════════════════════════════════════════════════════════════════════════ -->
+<!-- SECTION: COUNTRY INTELLIGENCE -->
+<!-- ═══════════════════════════════════════════════════════════════════════════ -->
+{hasCountryStats && (
+<>
+<div class="section-title">🌍 Country Intelligence</div>
+
+<div class="leaderboard">
+  <!-- Global Country Ranking -->
+  <div class="leaderboard-table">
+    <h3>🏆 Global Attack Leaderboard (All Time)</h3>
+    {cs.country_ranking.slice(0, 15).map((c: any, i: number) => (
+      <div class="lb-row">
+        <span class={`lb-rank ${i === 0 ? 'top1' : i === 1 ? 'top2' : i === 2 ? 'top3' : ''}`}>#{i+1}</span>
+        <span class="lb-flag">{FLAG_EMOJI[c.cc] || '🏴'}</span>
+        <span class="lb-name">{c.country}</span>
+        <span class="lb-hits">{c.hits.toLocaleString()}</span>
+        <span class="lb-pct">{c.pct}%</span>
+      </div>
+    ))}
+  </div>
+
+  <!-- Country chart -->
+  <div class="chart-card" style="display:flex;flex-direction:column;">
+    <h3>📊 Top Countries by Attack Volume</h3>
+    <canvas id="chart-countries" style="flex:1"></canvas>
+  </div>
+</div>
+
+<!-- Country Evolution Chart -->
 <div class="charts-grid">
-  <!-- SSH connections over time -->
+  <div class="chart-card wide">
+    <h3>📈 Country Evolution — Daily Attack Breakdown (Top 6)</h3>
+    <canvas id="chart-country-evolution"></canvas>
+  </div>
+</div>
+</>
+)}
+
+<!-- ═══════════════════════════════════════════════════════════════════════════ -->
+<!-- SECTION: PROTOCOL BREAKDOWN -->
+<!-- ═══════════════════════════════════════════════════════════════════════════ -->
+<div class="section-title">🔌 Protocol Breakdown</div>
+<div class="charts-grid">
+  <div class="chart-card">
+    <h3>🎯 Attacks by Protocol</h3>
+    <canvas id="chart-protocols"></canvas>
+  </div>
+
+  <div class="chart-card">
+    <h3>🔬 Country × Protocol Matrix</h3>
+    <canvas id="chart-proto-matrix"></canvas>
+  </div>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════════════════════════ -->
+<!-- SECTION: HOURLY HEATMAP -->
+<!-- ═══════════════════════════════════════════════════════════════════════════ -->
+{cs?.hourly_heatmap && (
+<>
+<div class="section-title">🕐 Attack Timing Heatmap</div>
+<div class="heatmap-container">
+  <div class="heatmap-card">
+    <h3>Hour × Day of Week — When Do Attacks Peak?</h3>
+    <div class="heatmap-grid">
+      <div class="heatmap-label"></div>
+      {['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(d => (
+        <div class="heatmap-label">{d}</div>
+      ))}
+      {cs.hourly_heatmap.map((row: number[], hour: number) => {
+        const maxVal = Math.max(...cs.hourly_heatmap.flat());
+        return (
+          <>
+            <div class="heatmap-label">{String(hour).padStart(2, '0')}h</div>
+            {row.map((val: number) => {
+              const intensity = maxVal > 0 ? val / maxVal : 0;
+              const bg = intensity === 0
+                ? 'rgba(255,255,255,0.02)'
+                : `rgba(0, 255, 136, ${0.08 + intensity * 0.7})`;
+              return <div class="heatmap-cell" style={`background:${bg}`} title={`${val} events`}></div>;
+            })}
+          </>
+        );
+      })}
+    </div>
+    <div style="display:flex; justify-content:center; gap:1rem; margin-top:1rem; font-size:0.7rem; color:var(--text-dim);">
+      <span>Less <span style="display:inline-block;width:12px;height:12px;background:rgba(0,255,136,0.08);border-radius:2px;vertical-align:middle;margin:0 2px;"></span></span>
+      <span><span style="display:inline-block;width:12px;height:12px;background:rgba(0,255,136,0.3);border-radius:2px;vertical-align:middle;margin:0 2px;"></span></span>
+      <span><span style="display:inline-block;width:12px;height:12px;background:rgba(0,255,136,0.55);border-radius:2px;vertical-align:middle;margin:0 2px;"></span></span>
+      <span><span style="display:inline-block;width:12px;height:12px;background:rgba(0,255,136,0.78);border-radius:2px;vertical-align:middle;margin:0 2px;"></span> More</span>
+    </div>
+  </div>
+</div>
+</>
+)}
+
+<!-- ═══════════════════════════════════════════════════════════════════════════ -->
+<!-- SECTION: REPEAT OFFENDERS -->
+<!-- ═══════════════════════════════════════════════════════════════════════════ -->
+{cs?.repeat_offenders?.length > 0 && (
+<>
+<div class="section-title">🎯 Repeat Offenders — Most Persistent Attackers</div>
+<div style="padding: 0 1rem;">
+  <div class="offenders-table">
+    <h3>IPs seen attacking across multiple days</h3>
+    {cs.repeat_offenders.slice(0, 10).map((o: any) => (
+      <div class="off-row">
+        <span class="lb-flag">{FLAG_EMOJI[o.cc] || '🏴'}</span>
+        <span class="off-ip">{o.ip}</span>
+        <span class="off-days" title="Days active">{o.days}d</span>
+        <span class="off-hits">{o.total_hits.toLocaleString()}</span>
+        <span class="off-protos">
+          {o.protocols.slice(0, 4).map((p: string) => (
+            <span class="off-proto-tag">{p}</span>
+          ))}
+        </span>
+        <span class="off-isp">{o.isp || ''}</span>
+      </div>
+    ))}
+  </div>
+</div>
+</>
+)}
+
+<!-- ═══════════════════════════════════════════════════════════════════════════ -->
+<!-- SECTION: TRADITIONAL STATS (SSH, Passwords, etc.) -->
+<!-- ═══════════════════════════════════════════════════════════════════════════ -->
+<div class="section-title">🔐 SSH & Credential Intelligence</div>
+<div class="charts-grid">
   <div class="chart-card wide">
     <h3>🔌 SSH Connections — Last {reports.length} days</h3>
     <canvas id="chart-ssh"></canvas>
   </div>
 
-  <!-- Login attempts -->
   <div class="chart-card">
     <h3>🔐 Login attempts per day</h3>
     <canvas id="chart-logins"></canvas>
   </div>
 
-  <!-- Unique IPs -->
   <div class="chart-card">
     <h3>🌍 Unique attacking IPs per day</h3>
     <canvas id="chart-ips"></canvas>
   </div>
 
-  <!-- Top passwords -->
   <div class="chart-card wide">
-    <h3>🔑 Most used passwords (last {reports.length} days)</h3>
+    <h3>🔑 Most used passwords</h3>
     <canvas id="chart-passwords"></canvas>
   </div>
 
-  <!-- Galah HTTP hits -->
   {totalGalahReqs > 0 && (
     <div class="chart-card wide">
       <h3>🌐 HTTP Hits per day</h3>
@@ -263,7 +552,6 @@ const jsonBackfirePortData   = JSON.stringify(topBackfirePorts.map(([,n]) => n))
     </div>
   )}
 
-  <!-- Top paths (Galah) -->
   {topPaths.length > 0 && (
     <div class="chart-card">
       <h3>🎯 Most probed HTTP paths</h3>
@@ -271,32 +559,52 @@ const jsonBackfirePortData   = JSON.stringify(topBackfirePorts.map(([,n]) => n))
     </div>
   )}
 
-  <!-- Top SSH commands -->
   {topCommands.length > 0 && (
     <div class="chart-card">
-      <h3>💻 Top SSH commands run by attackers</h3>
+      <h3>💻 Top SSH commands</h3>
       <canvas id="chart-cmds"></canvas>
     </div>
   )}
 
-  <!-- Top attacker open ports -->
   {topBackfirePorts.length > 0 && (
     <div class="chart-card">
-      <h3>💥 Open Ports Discovered on Attackers</h3>
+      <h3>💥 Open Ports on Attackers (Backfire)</h3>
       <canvas id="chart-backfire-ports"></canvas>
+    </div>
+  )}
+
+  <!-- ISP ranking -->
+  {cs?.top_isps?.length > 0 && (
+    <div class="chart-card">
+      <h3>🏢 Top ISPs / Hosting Providers</h3>
+      <canvas id="chart-isps"></canvas>
     </div>
   )}
 </div>
 
+<!-- ═══════════════════════════════════════════════════════════════════════════ -->
+<!-- SECTION: NEW vs RETURNING IPS -->
+<!-- ═══════════════════════════════════════════════════════════════════════════ -->
+{cs?.daily && (
+<div class="charts-grid">
+  <div class="chart-card wide">
+    <h3>🆕 New vs Returning IPs per Day</h3>
+    <canvas id="chart-new-returning"></canvas>
+  </div>
+</div>
+)}
+
 <div class="powered">
-  Data collected by <strong>HoneyAI</strong> and legacy decoys on a Raspberry Pi 5 homelab ·
-  Updated daily at 22:30 UTC ·
-  <a href="/reports" style="color:var(--accent)">View daily reports →</a>
+  Data collected by <strong>HoneyAI</strong> on a Raspberry Pi 5 homelab ·
+  Updated daily at 22:30 UTC · Powered by <a href="https://honey-ai.dev" style="color:var(--green)">honey-ai.dev</a> ·
+  <a href="/reports" style="color:var(--green)">View daily reports →</a>
 </div>
 
 <!-- Chart.js -->
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js" is:inline></script>
-<script define:vars={{ jsonDates, jsonSSH, jsonLogins, jsonIPs, jsonColors, jsonPassLabels, jsonPassData, jsonGalah, jsonPathLabels, jsonPathData, jsonCmdLabels, jsonCmdData, jsonBackfirePortLabels, jsonBackfirePortData }}>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.js" integrity="sha384-tgbB5AKnszdcfwcZtTfuhR3Ko1XZdlDfsLtkxiiAZiVkkXCkFmp+FQFh+V/UTo54" crossorigin="anonymous" is:inline></script>
+<script type="application/json" id="stats-data" is:inline set:html={statsData}></script>
+<script>
+const { jsonDates, jsonSSH, jsonLogins, jsonIPs, jsonColors, jsonPassLabels, jsonPassData, jsonGalah, jsonPathLabels, jsonPathData, jsonCmdLabels, jsonCmdData, jsonBackfirePortLabels, jsonBackfirePortData, jsonCountryStats } = JSON.parse(document.getElementById('stats-data').textContent);
 
 const DATES   = JSON.parse(jsonDates);
 const SSH     = JSON.parse(jsonSSH);
@@ -312,6 +620,7 @@ const CMD_LBL  = JSON.parse(jsonCmdLabels);
 const CMD_DATA = JSON.parse(jsonCmdData);
 const BK_PORT_LBL = JSON.parse(jsonBackfirePortLabels);
 const BK_PORT_DATA = JSON.parse(jsonBackfirePortData);
+const CS = JSON.parse(jsonCountryStats);
 
 const baseOpts = {
   responsive: true,
@@ -326,105 +635,188 @@ const baseOpts = {
   }
 };
 
-// SSH connections line chart
-new Chart(document.getElementById('chart-ssh'), {
-  type: 'line',
-  data: {
-    labels: DATES,
-    datasets: [{
-      data: SSH,
-      borderColor: '#e94560',
-      backgroundColor: 'rgba(233,69,96,0.1)',
-      fill: true,
-      tension: 0.4,
-      pointBackgroundColor: COLORS,
-      pointRadius: 5,
-      pointHoverRadius: 8,
-    }]
-  },
-  options: { ...baseOpts }
-});
+// ═══════════════════════════════════════════════════════════════════════════
+// COUNTRY CHARTS
+// ═══════════════════════════════════════════════════════════════════════════
 
-// Login attempts bar
-new Chart(document.getElementById('chart-logins'), {
-  type: 'bar',
-  data: {
-    labels: DATES,
-    datasets: [{
-      data: LOGINS,
-      backgroundColor: COLORS,
-      borderRadius: 4,
-    }]
-  },
-  options: { ...baseOpts }
-});
-
-// Unique IPs area
-new Chart(document.getElementById('chart-ips'), {
-  type: 'line',
-  data: {
-    labels: DATES,
-    datasets: [{
-      data: IPS,
-      borderColor: '#22d3ee',
-      backgroundColor: 'rgba(34,211,238,0.1)',
-      fill: true,
-      tension: 0.4,
-      pointRadius: 4,
-    }]
-  },
-  options: { ...baseOpts }
-});
-
-// Top passwords horizontal bar
-new Chart(document.getElementById('chart-passwords'), {
-  type: 'bar',
-  data: {
-    labels: PW_LBL,
-    datasets: [{
-      data: PW_DATA,
-      backgroundColor: 'rgba(233,69,96,0.7)',
-      borderColor: '#e94560',
-      borderWidth: 1,
-      borderRadius: 4,
-    }]
-  },
-  options: {
-    ...baseOpts,
-    indexAxis: 'y',
-    scales: {
-      x: { ...baseOpts.scales.x, beginAtZero: true },
-      y: { ...baseOpts.scales.y, ticks: { color: '#94a3b8', font: { family: 'JetBrains Mono', size: 11 } } }
-    }
-  }
-});
-
-// Galah HTTP hits
-if (document.getElementById('chart-galah')) {
-  new Chart(document.getElementById('chart-galah'), {
+// Top countries bar chart
+if (document.getElementById('chart-countries') && CS.country_ranking) {
+  const top10 = CS.country_ranking.slice(0, 10);
+  new Chart(document.getElementById('chart-countries'), {
     type: 'bar',
     data: {
-      labels: DATES,
+      labels: top10.map(c => `${c.cc} ${c.country}`),
       datasets: [{
-        data: GALAH,
-        backgroundColor: 'rgba(167,139,250,0.6)',
-        borderColor: '#a78bfa',
-        borderWidth: 1,
+        data: top10.map(c => c.hits),
+        backgroundColor: [
+          'rgba(239,68,68,0.7)', 'rgba(249,115,22,0.7)', 'rgba(245,158,11,0.7)',
+          'rgba(34,211,238,0.6)', 'rgba(0,255,136,0.5)', 'rgba(167,139,250,0.5)',
+          'rgba(236,72,153,0.5)', 'rgba(99,102,241,0.5)', 'rgba(20,184,166,0.5)',
+          'rgba(148,163,184,0.5)'
+        ],
         borderRadius: 4,
       }]
     },
-    options: { ...baseOpts }
+    options: {
+      ...baseOpts,
+      indexAxis: 'y',
+      scales: {
+        x: { ...baseOpts.scales.x, beginAtZero: true },
+        y: { ...baseOpts.scales.y, ticks: { color: '#94a3b8', font: { size: 11 } } }
+      }
+    }
   });
 }
 
-// Top paths (Galah)
-if (document.getElementById('chart-paths') && PATH_LBL.length) {
-  new Chart(document.getElementById('chart-paths'), {
+// Country evolution stacked area chart
+if (document.getElementById('chart-country-evolution') && CS.daily && CS.days_list) {
+  const days = CS.days_list;
+  const topCC = CS.country_ranking.slice(0, 6).map(c => c.cc);
+  const palette = ['#ef4444', '#f59e0b', '#22d3ee', '#00ff88', '#a78bfa', '#f472b6'];
+
+  const datasets = topCC.map((cc, i) => ({
+    label: cc,
+    data: days.map(d => CS.daily[d]?.countries?.[cc] || 0),
+    backgroundColor: palette[i] + '40',
+    borderColor: palette[i],
+    borderWidth: 1.5,
+    fill: true,
+    tension: 0.4,
+    pointRadius: 2,
+  }));
+
+  new Chart(document.getElementById('chart-country-evolution'), {
+    type: 'line',
+    data: { labels: days, datasets },
+    options: {
+      ...baseOpts,
+      plugins: {
+        legend: { display: true, position: 'top', labels: { color: '#94a3b8', font: { size: 10 }, usePointStyle: true, pointStyle: 'circle' } },
+        tooltip: baseOpts.plugins.tooltip
+      },
+      scales: {
+        ...baseOpts.scales,
+        y: { ...baseOpts.scales.y, stacked: true }
+      }
+    }
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// PROTOCOL CHARTS
+// ═══════════════════════════════════════════════════════════════════════════
+
+if (document.getElementById('chart-protocols') && CS.protocols) {
+  const protos = CS.protocols.slice(0, 10);
+  const protoColors = {
+    ssh: '#ef4444', telnet: '#f97316', http: '#a78bfa', mssql: '#22d3ee',
+    mysql: '#00ff88', redis: '#f43f5e', ftp: '#fbbf24', smtp: '#818cf8',
+    snmp: '#2dd4bf', git: '#94a3b8', mcp: '#e879f9', httpproxy: '#7dd3fc'
+  };
+  new Chart(document.getElementById('chart-protocols'), {
+    type: 'doughnut',
+    data: {
+      labels: protos.map(p => `${p.protocol} (${p.pct}%)`),
+      datasets: [{
+        data: protos.map(p => p.hits),
+        backgroundColor: protos.map(p => (protoColors[p.protocol] || '#64748b') + 'cc'),
+        borderColor: '#0a0a0f',
+        borderWidth: 2,
+      }]
+    },
+    options: {
+      responsive: true,
+      plugins: {
+        legend: { position: 'right', labels: { color: '#94a3b8', font: { size: 10 }, padding: 8, usePointStyle: true } },
+        tooltip: baseOpts.plugins.tooltip
+      }
+    }
+  });
+}
+
+// Country × Protocol matrix (stacked horizontal bar)
+if (document.getElementById('chart-proto-matrix') && CS.country_protocol_matrix) {
+  const matrix = CS.country_protocol_matrix;
+  const countries = Object.keys(matrix);
+  const protos = Object.keys(matrix[countries[0]] || {});
+  const protoColors2 = ['#ef4444', '#22d3ee', '#00ff88', '#f59e0b', '#a78bfa', '#f43f5e'];
+
+  new Chart(document.getElementById('chart-proto-matrix'), {
     type: 'bar',
     data: {
-      labels: PATH_LBL,
+      labels: countries,
+      datasets: protos.map((p, i) => ({
+        label: p,
+        data: countries.map(cc => matrix[cc]?.[p] || 0),
+        backgroundColor: (protoColors2[i] || '#64748b') + '99',
+        borderRadius: 2,
+      }))
+    },
+    options: {
+      ...baseOpts,
+      indexAxis: 'y',
+      plugins: {
+        legend: { display: true, position: 'top', labels: { color: '#94a3b8', font: { size: 9 }, usePointStyle: true } },
+        tooltip: baseOpts.plugins.tooltip
+      },
+      scales: {
+        x: { ...baseOpts.scales.x, stacked: true },
+        y: { ...baseOpts.scales.y, stacked: true, ticks: { font: { size: 11 } } }
+      }
+    }
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// NEW vs RETURNING IPs
+// ═══════════════════════════════════════════════════════════════════════════
+
+if (document.getElementById('chart-new-returning') && CS.daily && CS.days_list) {
+  const days = CS.days_list;
+  new Chart(document.getElementById('chart-new-returning'), {
+    type: 'bar',
+    data: {
+      labels: days,
+      datasets: [
+        {
+          label: 'New IPs',
+          data: days.map(d => CS.daily[d]?.new_ips || 0),
+          backgroundColor: 'rgba(0,255,136,0.6)',
+          borderRadius: 2,
+        },
+        {
+          label: 'Returning IPs',
+          data: days.map(d => CS.daily[d]?.returning_ips || 0),
+          backgroundColor: 'rgba(239,68,68,0.5)',
+          borderRadius: 2,
+        }
+      ]
+    },
+    options: {
+      ...baseOpts,
+      plugins: {
+        legend: { display: true, position: 'top', labels: { color: '#94a3b8', font: { size: 10 }, usePointStyle: true } },
+        tooltip: baseOpts.plugins.tooltip
+      },
+      scales: {
+        x: { ...baseOpts.scales.x, stacked: true },
+        y: { ...baseOpts.scales.y, stacked: true }
+      }
+    }
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ISP CHART
+// ═══════════════════════════════════════════════════════════════════════════
+
+if (document.getElementById('chart-isps') && CS.top_isps) {
+  new Chart(document.getElementById('chart-isps'), {
+    type: 'bar',
+    data: {
+      labels: CS.top_isps.map(i => i.isp.length > 30 ? i.isp.slice(0, 28) + '…' : i.isp),
       datasets: [{
-        data: PATH_DATA,
+        data: CS.top_isps.map(i => i.hits),
         backgroundColor: 'rgba(167,139,250,0.5)',
         borderColor: '#a78bfa',
         borderWidth: 1,
@@ -436,61 +828,104 @@ if (document.getElementById('chart-paths') && PATH_LBL.length) {
       indexAxis: 'y',
       scales: {
         x: { ...baseOpts.scales.x, beginAtZero: true },
-        y: { ...baseOpts.scales.y, ticks: { color: '#94a3b8', font: { family: 'JetBrains Mono', size: 10 } } }
+        y: { ...baseOpts.scales.y, ticks: { color: '#94a3b8', font: { size: 9 } } }
       }
     }
   });
 }
 
-// Top SSH commands
+// ═══════════════════════════════════════════════════════════════════════════
+// EXISTING CHARTS (SSH, Logins, IPs, Passwords, Galah, Commands, Backfire)
+// ═══════════════════════════════════════════════════════════════════════════
+
+new Chart(document.getElementById('chart-ssh'), {
+  type: 'line',
+  data: { labels: DATES, datasets: [{ data: SSH, borderColor: '#e94560', backgroundColor: 'rgba(233,69,96,0.1)', fill: true, tension: 0.4, pointBackgroundColor: COLORS, pointRadius: 5, pointHoverRadius: 8 }] },
+  options: baseOpts
+});
+
+new Chart(document.getElementById('chart-logins'), {
+  type: 'bar',
+  data: { labels: DATES, datasets: [{ data: LOGINS, backgroundColor: COLORS, borderRadius: 4 }] },
+  options: baseOpts
+});
+
+new Chart(document.getElementById('chart-ips'), {
+  type: 'line',
+  data: { labels: DATES, datasets: [{ data: IPS, borderColor: '#22d3ee', backgroundColor: 'rgba(34,211,238,0.1)', fill: true, tension: 0.4, pointRadius: 4 }] },
+  options: baseOpts
+});
+
+new Chart(document.getElementById('chart-passwords'), {
+  type: 'bar',
+  data: { labels: PW_LBL, datasets: [{ data: PW_DATA, backgroundColor: 'rgba(233,69,96,0.7)', borderColor: '#e94560', borderWidth: 1, borderRadius: 4 }] },
+  options: {
+    responsive: true,
+    indexAxis: 'y',
+    plugins: { legend: { display: false }, tooltip: baseOpts.plugins.tooltip },
+    scales: {
+      x: { grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { color: '#94a3b8', font: { size: 10 } }, beginAtZero: true },
+      y: { grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { color: '#94a3b8', font: { family: 'JetBrains Mono', size: 11 } } }
+    }
+  }
+});
+
+if (document.getElementById('chart-galah')) {
+  new Chart(document.getElementById('chart-galah'), {
+    type: 'bar',
+    data: { labels: DATES, datasets: [{ data: GALAH, backgroundColor: 'rgba(167,139,250,0.6)', borderColor: '#a78bfa', borderWidth: 1, borderRadius: 4 }] },
+    options: baseOpts
+  });
+}
+
+if (document.getElementById('chart-paths') && PATH_LBL.length) {
+  new Chart(document.getElementById('chart-paths'), {
+    type: 'bar',
+    data: { labels: PATH_LBL, datasets: [{ data: PATH_DATA, backgroundColor: 'rgba(167,139,250,0.5)', borderColor: '#a78bfa', borderWidth: 1, borderRadius: 4 }] },
+    options: {
+      responsive: true,
+      indexAxis: 'y',
+      plugins: { legend: { display: false }, tooltip: baseOpts.plugins.tooltip },
+      scales: {
+        x: { grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { color: '#94a3b8', font: { size: 10 } }, beginAtZero: true },
+        y: { grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { color: '#94a3b8', font: { family: 'JetBrains Mono', size: 10 } } }
+      }
+    }
+  });
+}
+
 if (document.getElementById('chart-cmds') && CMD_LBL.length) {
   new Chart(document.getElementById('chart-cmds'), {
     type: 'bar',
-    data: {
-      labels: CMD_LBL,
-      datasets: [{
-        data: CMD_DATA,
-        backgroundColor: 'rgba(34,211,238,0.5)',
-        borderColor: '#22d3ee',
-        borderWidth: 1,
-        borderRadius: 4,
-      }]
-    },
+    data: { labels: CMD_LBL, datasets: [{ data: CMD_DATA, backgroundColor: 'rgba(34,211,238,0.5)', borderColor: '#22d3ee', borderWidth: 1, borderRadius: 4 }] },
     options: {
-      ...baseOpts,
+      responsive: true,
       indexAxis: 'y',
+      plugins: { legend: { display: false }, tooltip: baseOpts.plugins.tooltip },
       scales: {
-        x: { ...baseOpts.scales.x, beginAtZero: true },
-        y: { ...baseOpts.scales.y, ticks: { color: '#94a3b8', font: { family: 'JetBrains Mono', size: 10 } } }
+        x: { grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { color: '#94a3b8', font: { size: 10 } }, beginAtZero: true },
+        y: { grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { color: '#94a3b8', font: { family: 'JetBrains Mono', size: 10 } } }
       }
     }
   });
 }
 
-// Top attacker open ports
 if (document.getElementById('chart-backfire-ports') && BK_PORT_LBL.length) {
   new Chart(document.getElementById('chart-backfire-ports'), {
     type: 'bar',
-    data: {
-      labels: BK_PORT_LBL,
-      datasets: [{
-        data: BK_PORT_DATA,
-        backgroundColor: 'rgba(244,63,94,0.5)',
-        borderColor: '#f43f5e',
-        borderWidth: 1,
-        borderRadius: 4,
-      }]
-    },
+    data: { labels: BK_PORT_LBL, datasets: [{ data: BK_PORT_DATA, backgroundColor: 'rgba(244,63,94,0.5)', borderColor: '#f43f5e', borderWidth: 1, borderRadius: 4 }] },
     options: {
-      ...baseOpts,
+      responsive: true,
       indexAxis: 'y',
+      plugins: { legend: { display: false }, tooltip: baseOpts.plugins.tooltip },
       scales: {
-        x: { ...baseOpts.scales.x, beginAtZero: true },
-        y: { ...baseOpts.scales.y, ticks: { color: '#94a3b8', font: { family: 'JetBrains Mono', size: 10 } } }
+        x: { grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { color: '#94a3b8', font: { size: 10 } }, beginAtZero: true },
+        y: { grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { color: '#94a3b8', font: { family: 'JetBrains Mono', size: 10 } } }
       }
     }
   });
 }
+
 </script>
 
 </BaseLayout>

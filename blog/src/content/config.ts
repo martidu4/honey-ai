@@ -37,6 +37,33 @@ const reports = defineCollection({
       time: z.string().optional(),
       rdns: z.string().optional()
     })).default([]),
+    // 🤖 MCP Agent Trap
+    mcp_requests: z.number().default(0),
+    mcp_ips: z.number().default(0),
+    mcp_tools_called: z.array(z.string()).default([]),
+    // 💾 MSSQL Honeypot
+    mssql_events: z.number().default(0),
+    mssql_ips: z.number().default(0),
+    mssql_top_credentials: z.array(z.string()).default([]),
+    // 📡 SNMP Honeypot
+    snmp_events: z.number().default(0),
+    snmp_ips: z.number().default(0),
+    snmp_top_communities: z.array(z.string()).default([]),
+    // 🔍 Portscan Detection
+    portscan_events: z.number().default(0),
+    portscan_ips: z.number().default(0),
+    portscan_top_ports: z.array(z.object({
+      port: z.number(),
+      count: z.number()
+    })).default([]),
+    // 📊 Protocol Breakdown
+    protocol_breakdown: z.array(z.object({
+      protocol: z.string(),
+      events: z.number()
+    })).default([]),
+    // 🛡️ AI Defense Stats
+    prompt_injection_blocked: z.number().default(0),
+    identity_leak_blocked: z.number().default(0),
   }),
 });
 
@@ -52,7 +79,7 @@ const blog = defineCollection({
     total_ips: z.number().default(0),
     total_events: z.number().default(0),
     ai_model: z.string().default('qwen2.5:1.5b'),
-    report_date: z.string().default(''),  // links back to the data report
+    report_date: z.coerce.string().default(''),  // links back to the data report
   }),
 });
 

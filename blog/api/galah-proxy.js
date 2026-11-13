@@ -1,10 +1,11 @@
 // Vercel Serverless Function — Galah LLM Honeypot Proxy
 // Cualquier path no estático en honey-ai.dev llega aquí
 // y se reenvía a Galah en el Pi 5 → respuesta HTML fake generada por LLM
-// Reports to ALL 4 platforms via shared helper
+// Reports to ALL 4 platforms via shared helper — only for non-GET tarpit hits
+// that are not cross-site; everything else is just logged + Telegram.
 
-import { reportToAllPlatforms } from './_lib/report-all.js';
-import { clientIp, isReportableIp } from './_lib/client-ip.js';
+import { reportToAllPlatforms, alertTelegram } from './_lib/report-all.js';
+import { clientIp, isReportableIp, requestSite } from './_lib/client-ip.js';
 //
 // Flujo: Scanner → honey-ai.dev/wp-login.php
 //        → vercel.json catch-all → /api/galah-proxy
@@ -13,9 +14,6 @@ import { clientIp, isReportableIp } from './_lib/client-ip.js';
 //        → Loggea en event_log.json del Pi 5
 
 const GALAH_URL = process.env.GALAH_URL || 'http://localhost:8080';
-const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN;
-const TELEGRAM_CHAT  = process.env.TELEGRAM_CHAT_ID;
-const ABUSEIPDB_KEY  = process.env.ABUSEIPDB_KEY;
 
 // Paths del blog legítimo — no proxear a Galah (son páginas reales)
 const BLOG_PREFIXES = ['/reports', '/about', '/assets', '/favicon', '/_astro', '/api/', '/blog', '/rss.xml', '/stats', '/comedy', '/subscribe', '/admin', '/login', '/wp-admin', '/phpmyadmin', '/cpanel', '/og-default', '/robots.txt', '/sitemap'];
@@ -29,57 +27,11 @@ const TARPIT_PATTERNS = ['.env', '.git', 'wp-login', 'wp-includes', 'wp-content'
 // Helper: sleep ms
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-// Helper: report IP to AbuseIPDB
-async function reportToAbuseIPDB(ip, path, ua) {
-  if (!ABUSEIPDB_KEY) return;
-  const comment = `HTTP tarpit triggered at ${path}. Scanner trapped for ~30s. UA: ${ua.substring(0, 100)}`;
-  fetch('https://api.abuseipdb.com/api/v2/report', {
-    method: 'POST',
-    headers: { 'Key': ABUSEIPDB_KEY, 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ ip, categories: '19,21', comment }).toString(),
-  }).catch(() => {});
-}
-
-// Helper: send Telegram alert (rate-limited per IP to avoid spam)
-const _telegramCooldown = new Map(); // ip → { lastSent, hitCount }
-const TELEGRAM_COOLDOWN_MS = 5 * 60 * 1000; // 5 min per IP
-
-function alertTelegram(emoji, rawPath, ip, ua, extra = '') {
-  if (!TELEGRAM_TOKEN || !TELEGRAM_CHAT) return;
-  const isPrivateIP = /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1)/.test(ip);
-  if (isPrivateIP) return;
+// Telegram alert for external, non-Vercel-crawler hits. Escaping and the
+// per-IP cooldown live in the shared helper.
+function alertDecoy(emoji, path, ip, ua, extra = '') {
   if (INTERNAL_UA.some(u => ua.includes(u))) return;
-
-  // Per-IP rate limit: 1 alert per 5 minutes, count suppressed hits
-  const now = Date.now();
-  const entry = _telegramCooldown.get(ip);
-  if (entry && (now - entry.lastSent) < TELEGRAM_COOLDOWN_MS) {
-    entry.hitCount++;
-    return; // suppress — already alerted recently
-  }
-
-  // Build alert with hit count if suppressed hits exist
-  const hitInfo = entry?.hitCount > 0 ? `\n🔁 <b>${entry.hitCount} hits suppressed</b> since last alert` : '';
-  _telegramCooldown.set(ip, { lastSent: now, hitCount: 0 });
-
-  // Evict old entries to prevent memory growth (Vercel serverless = short lived, but just in case)
-  if (_telegramCooldown.size > 5000) {
-    const oldest = _telegramCooldown.keys().next().value;
-    _telegramCooldown.delete(oldest);
-  }
-
-  const msg =
-    `${emoji} <b>HoneyAI Web Decoy</b>\n` +
-    `📍 <code>${rawPath}</code>\n` +
-    `🌍 IP: <code>${ip}</code>\n` +
-    `🖥️ UA: <code>${ua.substring(0, 80)}</code>` +
-    (extra ? `\n${extra}` : '') +
-    hitInfo;
-  fetch(`https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chat_id: TELEGRAM_CHAT, text: msg, parse_mode: 'HTML' }),
-  }).catch(() => {});
+  alertTelegram(ip, path, ua, { emoji, title: 'HoneyAI Web Decoy', extra });
 }
 
 // Blocked abusive IPs — instant 403, no tarpit, no alerts
@@ -104,7 +56,7 @@ export default async function handler(req, res) {
     return res.status(403).send('Forbidden');
   }
 
-  const isPrivate = /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1)/.test(ip);
+  const isPrivate = !isReportableIp(ip);
   const ua = req.headers['user-agent'] || 'unknown';
 
   // Sanitize path: strip null bytes, double dots, and control chars
@@ -113,12 +65,14 @@ export default async function handler(req, res) {
   // ── TARPIT: slow-drip response for known scanner paths ──
   const isTarpitPath = TARPIT_PATTERNS.some(p => safePath.toLowerCase().includes(p));
   if (isTarpitPath && !isPrivate) {
-    // Report to ALL 4 platforms with correct attacker IP
-    reportToAllPlatforms(ip, rawPath, ua, {
-      categories: '19,21',
-      detail: `HTTP tarpit triggered at ${rawPath}. Scanner trapped for ~30s`,
-    });
-    alertTelegram('🐌', rawPath, ip, ua, '⏱️ <b>TARPIT ACTIVADO</b> — scanner atrapado ~30s');
+    // Never report a plain GET/HEAD: any web page can make a visitor's browser
+    // load https://<blog>/.env (an <img>, a link prefetch) and get that innocent
+    // IP blocklisted. Only report other methods, and never cross-site ones.
+    const isRead = ['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+    if (!isRead && requestSite(req) !== 'cross') {
+      reportToAllPlatforms(ip, '19,21');
+    }
+    alertDecoy('🐌', rawPath, ip, ua, '⏱️ <b>TARPIT ACTIVADO</b> — scanner atrapado ~30s');
 
     // Fake Apache-looking response, dripped byte by byte
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -138,7 +92,7 @@ export default async function handler(req, res) {
     // Also ping Galah for blog event stats (path counts)
     fetch(`${GALAH_URL}${safePath}`, {
       method: 'GET',
-      headers: { 'User-Agent': ua, 'X-Forwarded-For': ip, 'X-Real-IP': ip },
+      headers: { 'User-Agent': ua, 'X-Forwarded-For': ip, 'X-Real-IP': ip, ...(process.env.HONEYAI_PROXY_SECRET ? { 'X-HoneyAI-Secret': process.env.HONEYAI_PROXY_SECRET } : {}) },
       signal: AbortSignal.timeout(5000),
     }).catch(() => {});
     return;
@@ -154,7 +108,7 @@ export default async function handler(req, res) {
       headers: {
         'User-Agent': ua,
         'X-Forwarded-For': ip,          // Galah loggea esta IP real del scanner
-        'X-Real-IP': ip,
+        'X-Real-IP': ip, ...(process.env.HONEYAI_PROXY_SECRET ? { 'X-HoneyAI-Secret': process.env.HONEYAI_PROXY_SECRET } : {}),
         'Accept': req.headers['accept'] || 'text/html',
       },
       // Pasar body si es POST
@@ -167,26 +121,13 @@ export default async function handler(req, res) {
     const body = await galahRes.text();
 
     // Alerta Telegram solo para IPs externas (sin spam de bots privados)
-    const isInternalCrawler = INTERNAL_UA.some(u => ua.includes(u));
-    if (TELEGRAM_TOKEN && TELEGRAM_CHAT && !isPrivate && !isInternalCrawler) {
+    if (!isPrivate) {
       const emoji =
         rawPath.includes('.env') || rawPath.includes('config') ? '🔑' :
         rawPath.includes('wp-') || rawPath.includes('admin')   ? '🚨' :
         rawPath.includes('.php')                               ? '⚠️' :
         rawPath.includes('backup') || rawPath.includes('.sql') ? '💾' : '🕷️';
-
-      const msg =
-        `${emoji} <b>HoneyAI Web Decoy</b>\n` +
-        `📍 <code>${req.method} ${rawPath}</code>\n` +
-        `🌍 IP: <code>${ip}</code>\n` +
-        `🖥️ UA: <code>${ua.substring(0, 80)}</code>\n` +
-        `📦 HoneyAI status: ${galahRes.status}`;
-
-      fetch(`https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chat_id: TELEGRAM_CHAT, text: msg, parse_mode: 'HTML' }),
-      }).catch(() => {});
+      alertDecoy(emoji, `${req.method} ${rawPath}`, ip, ua, `📦 HoneyAI status: ${galahRes.status}`);
     }
 
     // Devolver la respuesta de Galah tal cual al scanner

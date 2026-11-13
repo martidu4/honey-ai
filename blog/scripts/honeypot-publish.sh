@@ -5,15 +5,20 @@
 # Pi 5: /opt/honeyai/scripts/honeypot-publish.sh
 # =============================================================================
 set -Eeuo pipefail
-trap 'echo "[ERR] Failed at line $LINENO: $BASH_COMMAND" | tee -a /opt/honeyai/honeypot-publish.log' ERR
 
-source /opt/honeyai/scripts/.env
+# Paths are overridable from the environment; defaults are a generic install, see blog/README.md.
+SCRIPTS_DIR="${SCRIPTS_DIR:-/opt/honeyai/scripts}"
+HONEYAI_DIR="${HONEYAI_DIR:-/opt/honeyai}"
+ENV_FILE="${ENV_FILE:-${SCRIPTS_DIR}/.env}"
+LOG="${LOG:-/opt/honeyai/honeypot-publish.log}"
+trap 'echo "[ERR] Failed at line $LINENO: $BASH_COMMAND" | tee -a "$LOG"' ERR
 
-BLOG_DIR="/mnt/ssd/www/honeypot-blog"
+source "$ENV_FILE"
+
+BLOG_DIR="${BLOG_DIR:-/mnt/ssd/www/honeypot-blog}"
 CONTENT_DIR="${BLOG_DIR}/src/content/reports"
 TODAY=${TODAY:-$(date '+%Y-%m-%d')}
 POST_FILE="${CONTENT_DIR}/${TODAY}.md"
-LOG="/opt/honeyai/honeypot-publish.log"
 
 log() { echo "[$(date '+%H:%M:%S')] $*" | tee -a "$LOG"; }
 
@@ -28,8 +33,8 @@ log "=== HONEYPOT PUBLISH ${TODAY} ==="
 # ============================================================
 # 1. HONEYAI DATA
 # ============================================================
-HONEYAI_JSON_FILE="/opt/honeyai/logs/events.json"
-HONEYAI_STATS_SCRIPT="/opt/honeyai/honeyai-stats.py"
+HONEYAI_JSON_FILE="${HONEYAI_JSON_FILE:-${HONEYAI_DIR}/logs/events.json}"
+HONEYAI_STATS_SCRIPT="${HONEYAI_STATS_SCRIPT:-${HONEYAI_DIR}/honeyai-stats.py}"
 
 if [[ -f "$HONEYAI_JSON_FILE" && -f "$HONEYAI_STATS_SCRIPT" ]]; then
     log "Parsing HoneyAI events..."
@@ -108,7 +113,7 @@ else
 fi
 
 # 1.5 CANARYTOKEN DATA
-CANARY_JSON="/opt/honeyai/scripts/.canarytoken-triggers.json"
+CANARY_JSON="${CANARY_JSON:-${SCRIPTS_DIR}/.canarytoken-triggers.json}"
 CANARY_TRIGGERS=0
 CANARY_DETAILS="No canary tokens triggered"
 if [[ -f "$CANARY_JSON" ]]; then
@@ -154,7 +159,7 @@ fi
 # 3. ABUSEIPDB COUNT (Grepping from HoneyAI log)
 # ============================================================
 ABUSE_REPORTED=0
-HONEYAI_LOG_FILE="/opt/honeyai/logs/honeyai.log"
+HONEYAI_LOG_FILE="${HONEYAI_LOG_FILE:-${HONEYAI_DIR}/logs/honeyai.log}"
 if [[ -f "$HONEYAI_LOG_FILE" ]]; then
     set +o pipefail
     ABUSE_REPORTED=$(grep -a "${TODAY}" "$HONEYAI_LOG_FILE" 2>/dev/null | grep -a -c "AbuseIPDB: reported" || true)
@@ -165,14 +170,14 @@ fi
 # ============================================================
 # 3c. SURICATA IDS DATA
 # ============================================================
-SURICATA_LOG="/var/log/suricata/eve.json"
+SURICATA_LOG="${SURICATA_LOG:-/var/log/suricata/eve.json}"
 SURICATA_ALERTS=0
 SURICATA_IPS=0
 SURICATA_TOP_SIGS_RAW=""
 SURICATA_CATEGORIES_RAW=""
 
 if [[ -f "$SURICATA_LOG" ]]; then
-    SURI_RAW=$(python3 /opt/honeyai/scripts/suricata-stats.py "$TODAY" 2>/dev/null || echo "0|0||")
+    SURI_RAW=$(SURICATA_LOG="$SURICATA_LOG" python3 "${SCRIPTS_DIR}/suricata-stats.py" "$TODAY" 2>/dev/null || echo "0|0||")
     SURICATA_ALERTS=$(echo "$SURI_RAW" | cut -d'|' -f1)
     SURICATA_IPS=$(echo "$SURI_RAW" | cut -d'|' -f2)
     SURICATA_TOP_SIGS_RAW=$(echo "$SURI_RAW" | cut -d'|' -f3 | tr ';;' '\n')
@@ -203,8 +208,7 @@ build_yaml_array() {
         [[ -z "$item" ]] && continue
         # Escape backslash and double-quote for YAML string safety
         item="${item//\\/\\\\}"
-        local _dq='"'
-        item="${item//$_dq/\$_dq}"
+        item="${item//\"/\\\"}"
         $first || result+=", "
         result+="\"${item}\""
         first=false
@@ -232,7 +236,7 @@ SNMP_COMMUNITIES_YAML=$(build_yaml_array "$SNMP_COMMUNITIES_RAW")
 # ============================================================
 log "Generando ${POST_FILE}..."
 
-HUMAN_DATE=$(python3 -c "import datetime; d = datetime.datetime.strptime('$TODAY', '%Y-%m-%d'); months = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre']; print(f'{d.day} de {months[d.month-1]} de {d.year}')" 2>/dev/null || date -d "$TODAY" '+%-d de %B de %Y' 2>/dev/null || echo "$TODAY")
+HUMAN_DATE=$(python3 -c "import datetime, sys; d = datetime.datetime.strptime(sys.argv[1], '%Y-%m-%d'); months = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre']; print(f'{d.day} de {months[d.month-1]} de {d.year}')" "$TODAY" 2>/dev/null || date -d "$TODAY" '+%-d de %B de %Y' 2>/dev/null || echo "$TODAY")
 
 cat > "$POST_FILE" << MDEOF
 ---
@@ -330,7 +334,22 @@ MDEOF
 log "Post generado OK: ${POST_FILE}"
 
 # ============================================================
-# 7. DEPLOY A VERCEL (build en cloud)
+# 7. GENERATE COUNTRY STATS (geolocation data for /stats page)
+# ============================================================
+COUNTRY_STATS_SCRIPT="${COUNTRY_STATS_SCRIPT:-${SCRIPTS_DIR}/generate-country-stats.sh}"
+if [[ -f "$COUNTRY_STATS_SCRIPT" && -f "$HONEYAI_JSON_FILE" ]]; then
+    log "Generating country stats..."
+    # Export events from Docker container first
+    EVENTS_EXPORT=$(mktemp)
+    docker exec honeyai cat /app/logs/events.json > "$EVENTS_EXPORT" 2>/dev/null || cp "$HONEYAI_JSON_FILE" "$EVENTS_EXPORT"
+    bash "$COUNTRY_STATS_SCRIPT" "$EVENTS_EXPORT" "${BLOG_DIR}/src/data/country-stats.json" >> "$LOG" 2>&1 || log "WARNING: country stats failed (non-blocking)"
+    rm -f "$EVENTS_EXPORT"
+else
+    log "Skipping country stats (script or events not found)"
+fi
+
+# ============================================================
+# 8. DEPLOY A VERCEL (build en cloud)
 # ============================================================
 cd "$BLOG_DIR"
 

@@ -44,7 +44,7 @@ INSERT INTO `api_keys` VALUES
   (1,1,'AKIA3J3UHE32MVZOUVYX','aws_prod','2026-01-20 09:00:00'),
   (2,1,'sk_live_51abc123def456ghi789','stripe_prod','2026-01-20 09:05:00'),
   (3,1,'SG.fake1234567890.abcdefghijklmnop','sendgrid','2026-02-10 14:00:00'),
-  (4,2,'c971960fakefakefake','abuseipdb','2026-03-01 08:00:00');
+  (4,2,'5b2e8d4fakefakefake','abuseipdb','2026-03-01 08:00:00');
 
 -- Table structure for `sessions`
 DROP TABLE IF EXISTS `sessions`;

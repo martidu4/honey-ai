@@ -1,26 +1,21 @@
 // Fake API — /api/v1/config
 // Returns realistic-looking production config with canarytoken AWS keys
-// Reports directly to ALL 4 platforms + Telegram
+// Logs + Telegram only: never reported publicly, since a GET can be forced
+// on any visitor's browser by a third-party page (<img>, prefetch).
 
-import { reportToAllPlatforms, alertTelegram } from '../_lib/report-all.js';
-import { clientIp, isReportableIp } from '../_lib/client-ip.js';
+import { alertTelegram } from '../_lib/report-all.js';
+import { clientIp } from '../_lib/client-ip.js';
 
 export default async function handler(req, res) {
   // Trusted source only — see _lib/client-ip.js
   const ip = clientIp(req);
   const ua = req.headers['user-agent'] || 'unknown';
-  const isPrivate = /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1)/.test(ip);
 
-  if (!isPrivate) {
-    await reportToAllPlatforms(ip, '/api/v1/config', ua, {
-      categories: '15,21',
-      detail: 'Accessed fake config API /api/v1/config. Credential exfiltration attempt',
-    });
-    await alertTelegram(ip, '/api/v1/config', ua, {
-      emoji: '🔑',
-      extra: '⚠️ Attacker trying to exfiltrate credentials!',
-    });
-  }
+  // alertTelegram skips private/LAN IPs itself
+  await alertTelegram(ip, '/api/v1/config', ua, {
+    emoji: '🔑',
+    extra: '⚠️ Attacker trying to exfiltrate credentials!',
+  });
 
   res.setHeader('Content-Type', 'application/json');
   res.setHeader('Server', 'Apache/2.4.57 (Debian)');

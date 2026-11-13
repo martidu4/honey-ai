@@ -5,10 +5,31 @@ import { getCollection } from 'astro:content';
 const reports = (await getCollection('reports'))
   .sort((a, b) => new Date(b.data.date).getTime() - new Date(a.data.date).getTime());
 
+// Exclude generic/boring credentials to keep comedy actually funny
+const BORING_PASSWORDS = new Set([
+  'admin', 'password', 'root', '123456', '12345', '12345678', '1234', 'default',
+  'user', 'guest', 'ubuntu', 'debian', 'raspberry', 'support', 'qwerty', '123456789',
+  'admin123', 'pass', '1234567', 'oracle', 'postgres', 'mysql', 'centos', '1234567890',
+  '1qaz@wsx', 'qwe123', 'abc123', '123321', 'zxcvbn', 'azerty', 'telecom', 'admin1',
+  'admin2', '000000', '111111', '222222', '333333', '123123', '1111', 'testing', 'test',
+  'unknown', 'system', 'logins', 'login', 'manager', 'supervisor', 'cisco', 'fortinet',
+  'huawei', 'dlink', 'tplink', 'password123', 'pass123', '123pass', '<empty>'
+]);
+
+const BORING_COMMANDS = new Set([
+  'uname -a', 'uname -s -m', 'uname -s -v -n -r -m', 'uname -m', 'uname', 'id', 'whoami',
+  'w', 'ps', 'ls', 'exit', 'uptime', 'df -h', 'free -m', 'ls -la', 'uname -a;w', 'uname -a ; echo \'vt\'',
+  'uname -s -v -n -r -m', '/bin/./uname -s -v -n -r -m'
+]);
+
 // Aggregate all-time funny passwords with frequency count
 const passCount: Record<string, number> = {};
 for (const r of reports) {
   for (const pw of (r.data.funny_passwords || [])) {
+    if (BORING_PASSWORDS.has(pw.toLowerCase().trim())) continue;
+    // Reports up to 2026-09-12 stored SSH password hashes, not passwords. They are
+    // not readable and not funny, so keep them out of the hall of shame.
+    if (/^[0-9a-f]{16,}$/i.test(pw.trim())) continue;
     passCount[pw] = (passCount[pw] || 0) + 1;
   }
 }
@@ -18,6 +39,8 @@ const allPasswords = Object.entries(passCount).sort((a, b) => b[1] - a[1]);
 const cmdCount: Record<string, number> = {};
 for (const r of reports) {
   for (const cmd of (r.data.funny_commands || [])) {
+    const cleanCmd = cmd.trim();
+    if (BORING_COMMANDS.has(cleanCmd.toLowerCase()) || cleanCmd.length < 4) continue;
     cmdCount[cmd] = (cmdCount[cmd] || 0) + 1;
   }
 }

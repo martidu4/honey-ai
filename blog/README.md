@@ -12,7 +12,7 @@ This is **not just a blog**. It serves two purposes simultaneously:
 
 ### 1. 📊 Threat Intelligence Blog
 - Daily auto-generated attack reports
-- AI-analyzed threat summaries (via Ollama)
+- AI-analyzed threat summaries (Claude API, falls back to a local Ollama model)
 - Historical data, charts, RSS feed
 - Anyone can browse the real reports at `/blog` and `/reports`
 
@@ -25,7 +25,7 @@ The blog itself acts as a **web honeypot**:
 - **API Honeypot Endpoints**: `/api/v1/users`, `/api/v1/config`, `/api/v1/export` — fake REST APIs that serve bait data (user lists, database configs, CSV exports)
 - **Canary Webhooks**: `/api/canary-webhook` receives alerts when canary tokens are triggered
 
-Every interaction is logged and reported to Telegram.
+Hits are logged and sent to Telegram (rate-limited per IP). An IP is only reported to the public blocklists (AbuseIPDB, Blocklist.de, DShield, OTX) when it does something a browser never does by accident: submitting credentials to `/admin`, a non-GET request to a tarpit path, or using a canarytoken. Page loads and GETs are never reported, and reports carry a fixed text per category (never the path, User-Agent or body).
 
 ---
 
@@ -83,14 +83,27 @@ Set these environment variables in Vercel Dashboard → Settings → Environment
 TELEGRAM_TOKEN=your_bot_token
 TELEGRAM_CHAT_ID=your_chat_id
 
-# Optional — Galah AI proxy backend (if using external AI for catch-all)
-GALAH_URL=http://your-ollama-server:11434
+# Optional — HoneyAI HTTP honeypot that answers the catch-all (default http://localhost:8080)
+GALAH_URL=http://your-honeyai-host:8080
+
+# Required for /api/canary-webhook (requests without it get 403).
+# In canarytokens.org set the webhook URL to https://<blog>/api/canary-webhook?token=<same value>
+CANARY_WEBHOOK_SECRET=any_long_random_string
+
+# Optional — only if a proxy of yours sits in front of the functions: it must send this
+# value in the x-proxy-secret header, otherwise X-Forwarded-For is ignored
+TRUSTED_PROXY_SECRET=
 
 # Optional — reporting
 ABUSEIPDB_KEY=your_key
-OTX_API_KEY=your_key
+BLOCKLIST_DE_EMAIL=your_email
+DSHIELD_USER_ID=your_id
 DSHIELD_API_KEY=your_key
+OTX_API_KEY=your_key
+OTX_PULSE_ID=your_pulse_id
 ```
+
+The client IP comes from `x-vercel-forwarded-for` / `x-real-ip` (set by Vercel, not by the client), then from `X-Forwarded-For` only with `TRUSTED_PROXY_SECRET`, then from the socket. See `api/_lib/client-ip.js`.
 
 Point your domain's DNS to Vercel.
 
@@ -213,10 +226,32 @@ Four scripts automate the daily report lifecycle:
 Collects the day's attack data from HoneyAI logs (events.json), Suricata alerts, and community report stats. Generates a Markdown report in `src/content/reports/YYYY-MM-DD.md` with frontmatter stats.
 
 ### scripts/honeypot-blog-ai.sh
-Takes the stats report and sends it to a local LLM (Ollama) to generate an AI-written blog post in `src/content/blog/YYYY-MM-DD.md`. Then runs `astro build` and deploys to Vercel (or pushes to git).
+Takes the stats report and sends it to Claude (`ANTHROPIC_API_KEY`), or to Ollama if that fails, to write the blog post in `src/content/blog/YYYY-MM-DD.md`. HTML in the model output is neutralised outside code blocks before writing, and the site renders raw HTML in Markdown as text anyway. Then deploys to Vercel. `DRY=1` writes the post without cleaning up or deploying.
 
 ### scripts/honeypot-report.sh
-Sends a daily summary to Telegram with key metrics: total attacks, unique IPs, top protocols, top passwords, and notable events.
+Sends a daily summary to Telegram with key metrics: total attacks, unique IPs, top protocols, top passwords, and notable events (all attacker values HTML-escaped). `NOTG=1` prints the messages instead of sending them. With `CROWDSEC_CTI_KEY` it adds a CrowdSec CTI lookup of the top 3 IPs (`parse-cti.py`).
+
+### scripts/suricata-stats.py and scripts/parse-cti.py
+Helpers called by `honeypot-publish.sh` (Suricata alert counts from `eve.json`) and `honeypot-report.sh` (CrowdSec CTI).
+
+### Script paths
+Every path is an environment variable with a default, so the scripts run unchanged on another layout:
+
+| Variable | Default | Used by |
+|----------|---------|---------|
+| `SCRIPTS_DIR` | `/opt/honeyai/scripts` | all (state files, helpers) |
+| `ENV_FILE` | `$SCRIPTS_DIR/.env` | all |
+| `HONEYAI_DIR` | `/opt/honeyai` | publish, report, graduate (`logs/events.json`, `honeyai-stats.py`) |
+| `BLOG_DIR` | `/mnt/ssd/www/honeypot-blog` | publish, blog-ai |
+| `LOG` | `/opt/honeyai/honeypot-publish.log` (publish), `$SCRIPTS_DIR/honeypot-publish.log` (blog-ai) | publish, blog-ai |
+| `LOG_FILE` | `/opt/honeyai/honeypot-graduate.log` | graduate |
+| `EVENTS_FILE` / `HONEYAI_EVENTS_FILE` / `HONEYAI_JSON_FILE` | `$HONEYAI_DIR/logs/events.json` | report / graduate / publish |
+| `HONEYAI_STATS_SCRIPT`, `HONEYAI_LOG_FILE` | `$HONEYAI_DIR/honeyai-stats.py`, `$HONEYAI_DIR/logs/honeyai.log` | publish |
+| `CANARY_JSON` | `$SCRIPTS_DIR/.canarytoken-triggers.json` | publish, blog-ai |
+| `SURICATA_LOG` | `/var/log/suricata/eve.json` | publish, suricata-stats.py |
+| `COUNTRY_STATS_SCRIPT` | `$SCRIPTS_DIR/generate-country-stats.sh` (step skipped if missing) | publish |
+| `GRADUATED_FILE` | `$SCRIPTS_DIR/honeypot-graduated.txt` | graduate |
+| `AI_MODEL`, `OLLAMA_MODEL`, `OLLAMA_URL` | `claude-haiku-5-5`, `qwen2.5:1.5b`, `http://localhost:11434` | blog-ai |
 
 ### scripts/honeypot-graduate.sh
 Monitors repeat offenders. When an IP exceeds a threshold of attacks, it gets "graduated" to a permanent blocklist (via CrowdSec or iptables).
@@ -225,16 +260,17 @@ Monitors repeat offenders. When an IP exceeds a threshold of attacks, it gets "g
 
 1. Copy scripts to your server:
    ```bash
-   cp blog/scripts/*.sh /opt/honeyai/scripts/
-   chmod +x /opt/honeyai/scripts/*.sh
+   cp blog/scripts/*.sh blog/scripts/*.py /opt/honeyai/scripts/
+   chmod +x /opt/honeyai/scripts/*.sh /opt/honeyai/scripts/*.py
    ```
 
 2. Create a `.env` file with your API keys:
    ```bash
    cat > /opt/honeyai/scripts/.env << 'EOF'
    TELEGRAM_TOKEN=your_bot_token
-   TELEGRAM_CHAT=your_chat_id
-   ABUSEIPDB_KEY=your_key
+   TELEGRAM_CHAT_ID=your_chat_id
+   ANTHROPIC_API_KEY=your_key      # Optional, blog post + report summary
+   CROWDSEC_CTI_KEY=your_key       # Optional, CTI lookup in the report
    VERCEL_TOKEN=your_vercel_token  # For auto-deploy
    EOF
    ```
@@ -278,12 +314,12 @@ The `public/` directory contains intentional honeypot files:
 
 | Page | Mimics | Trigger |
 |------|--------|---------|
-| `/wp-admin` | WordPress admin login | Logs IP + sends Telegram alert |
+| `/wp-admin` | WordPress admin login | Static decoy (no beacon on load) |
 | `/phpmyadmin` | phpMyAdmin login | Same |
 | `/cpanel` | cPanel login | Same |
 | `/login` | Generic login form | Same |
-| `/admin` | Admin panel entry | Same |
-| `/admin/dashboard` | Full fake admin dashboard with users, stats | Logs clicks on fake user rows |
+| `/admin` | Admin panel entry | Login attempts POST to `/api/trap`; reported only with user + password |
+| `/admin/dashboard` | Full fake admin dashboard with users, stats | Clicks POST to `/api/trap` (Telegram only) |
 
 ---
 
@@ -295,8 +331,8 @@ The `public/` directory contains intentional honeypot files:
 | `GET /api/v1/config` | Fake server config with DB passwords | Config leak trap |
 | `GET /api/v1/export` | Fake CSV export of "customer" data | Data exfiltration trap |
 | `GET /api/v1/ioc` | IoC (Indicators of Compromise) feed | Real data for defenders |
-| `POST /api/canary-webhook` | Webhook receiver for canary alerts | Canarytoken integration |
-| `POST /api/trap` | Catch-all trap endpoint | Logs everything |
+| `POST /api/canary-webhook` | Webhook receiver for canary alerts | Canarytoken integration (needs `CANARY_WEBHOOK_SECRET`) |
+| `POST /api/trap` | Beacon from the decoy pages | Same-origin only (403 cross-site, 405 on GET) |
 
 ---
 
