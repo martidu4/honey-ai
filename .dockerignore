@@ -6,5 +6,5 @@ logs
 config.yaml
 config.pi5.yaml
 .env
-.host_key
+.host_key*
 scratch/

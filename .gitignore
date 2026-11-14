@@ -8,8 +8,8 @@
 config.yaml
 # deployment-specific configs (config.pi5.yaml, etc.)
 config.*.yaml
-# persistent SSH host key
-.host_key
+# persistent SSH host keys (rsa, ed25519, ecdsa)
+.host_key*
 
 # 📁 Runtime data
 logs/

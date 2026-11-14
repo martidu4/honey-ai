@@ -6,6 +6,8 @@
 'use strict';
 
 const vm = require('vm');
+const fs = require('fs');
+const path = require('path');
 
 // ─── CRIT #3: Safe Regex Execution with Timeout ──────────────────────────────
 // Custom command regexes are admin-defined in config.yaml.
@@ -99,12 +101,20 @@ const VALID_EVENT_KEYS = new Set([
     'machine', 'share', 'operation', 'status', 'dst_ip', 'dst_port', 'src_port',
     'proto', 'error_code', 'error_message', 'target_file', 'action', 'severity',
     'exfil_bytes', 'save_path', 'client_name', 'client_version', 'tool_arguments',
-    'repository', 'metadata', 'vnc_response', 'down', 'keysym', 'key_char', 'via_proxy'
+    'repository', 'metadata', 'vnc_response', 'down', 'keysym', 'key_char', 'via_proxy',
+    'truncated', 'event_count'
 ]);
+
+// Text fields are cut so one event cannot weigh megabytes (forced events.json rotation).
+// `command` keeps 4096: ssh.js already caps commands there and long one-liners (base64
+// droppers) are the payload we want to keep.
+const MAX_EVENT_FIELD = 512;
+const MAX_EVENT_COMMAND = 4096;
 
 /**
  * Sanitize event object keys against allowlist.
  * Unknown keys are stripped to prevent log injection via attacker-controlled fields.
+ * String values are truncated (MAX_EVENT_FIELD, `command` MAX_EVENT_COMMAND).
  * @param {object} event
  * @returns {object} Sanitized event
  */
@@ -113,7 +123,20 @@ function sanitizeEventKeys(event) {
     const dropped = [];
     for (const [key, value] of Object.entries(event)) {
         if (VALID_EVENT_KEYS.has(key)) {
-            clean[key] = value;
+            const max = key === 'command' ? MAX_EVENT_COMMAND : MAX_EVENT_FIELD;
+            if (value && typeof value === 'object') {
+                // Objects/arrays (tool_arguments, headers...): keep the start of the JSON as a string
+                let json = '';
+                try { json = JSON.stringify(value) || ''; } catch (_) {}
+                if (json.length > MAX_EVENT_COMMAND) {
+                    clean[key] = json.substring(0, MAX_EVENT_COMMAND);
+                    clean.truncated = true;
+                } else {
+                    clean[key] = value;
+                }
+            } else {
+                clean[key] = typeof value === 'string' && value.length > max ? value.substring(0, max) : value;
+            }
         } else {
             dropped.push(key);
         }
@@ -128,9 +151,40 @@ function sanitizeEventKeys(event) {
     return clean;
 }
 
+// RESP bulk string with the real byte length
+const bulk = s => '$' + Buffer.byteLength(s) + '\r\n' + s + '\r\n';
+
+// ─── Bounded capture folders ─────────────────────────────────────────────────
+/**
+ * Delete the oldest files (by mtime) of a folder until its total size is <= maxBytes.
+ * Call before saving an attacker file: a full folder makes room instead of stopping capture.
+ * @param {string} dir
+ * @param {number} maxBytes
+ */
+function pruneDir(dir, maxBytes) {
+    let files;
+    try {
+        files = fs.readdirSync(dir).map((name) => {
+            const p = path.join(dir, name);
+            try {
+                const st = fs.statSync(p);
+                return st.isFile() ? { p, size: st.size, mtime: st.mtimeMs } : null;
+            } catch (_) { return null; }
+        }).filter(Boolean);
+    } catch (_) { return; }
+    let total = files.reduce((sum, f) => sum + f.size, 0);
+    files.sort((a, b) => a.mtime - b.mtime);
+    for (const f of files) {
+        if (total <= maxBytes) break;
+        try { fs.unlinkSync(f.p); total -= f.size; } catch (_) {}
+    }
+}
+
 module.exports = {
     safeRegexMatch,
     normalizeIP,
     sanitizeEventKeys,
+    pruneDir,
+    bulk,
     VALID_EVENT_KEYS
 };

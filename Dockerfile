@@ -6,7 +6,8 @@ RUN corepack enable && corepack prepare pnpm@10.33.0 --activate
 WORKDIR /app
 
 COPY package.json pnpm-lock.yaml ./
-RUN pnpm install --frozen-lockfile --prod
+# --ignore-scripts: the preinstall hook fetches unpinned code from the registry at build time
+RUN pnpm install --frozen-lockfile --prod --ignore-scripts
 
 # ─── Runtime stage ────────────────────────────────────────────────────────────
 FROM node:22-alpine
@@ -17,8 +18,10 @@ LABEL org.opencontainers.image.source="https://github.com/martidu4/honey-ai"
 LABEL org.opencontainers.image.license="AGPL-3.0-or-later"
 
 # Security: run as non-root (delete pre-existing node user/group with GID/UID 1000)
+# HONEYAI_UID defaults to 1000 (as before); override at build time to use a UID that no host user owns.
+ARG HONEYAI_UID=1000
 RUN (deluser --remove-home node || true) && (delgroup node || true) && \
-    addgroup -g 1000 -S honeyai && adduser -u 1000 -S honeyai -G honeyai
+    addgroup -g ${HONEYAI_UID} -S honeyai && adduser -u ${HONEYAI_UID} -S honeyai -G honeyai
 
 WORKDIR /app
 

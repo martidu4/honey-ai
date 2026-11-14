@@ -10,6 +10,7 @@ const config = require('../core/config');
 const loggerModule = require('../core/logger');
 const reporter = require('../core/reporter');
 const hostProfile = require('../core/hostProfile');
+const limits = require('../core/limits');
 
 let socket = null;
 
@@ -30,6 +31,27 @@ function globalLimited() {
     const now = Date.now();
     if (now - globalStart > RATE_WINDOW_MS) { globalStart = now; globalCount = 0; }
     return ++globalCount > GLOBAL_MAX;
+}
+
+// Global cap on logged events per minute: with spoofed sources the per-IP caps never bite.
+// Past it, one event_flood summary per window and the rest is dropped.
+const EVENTS_GLOBAL_MAX = 600;
+let eventsStart = 0;
+let eventsCount = 0;
+let eventsSummarized = false;
+
+// Returns the event to log: the event itself, the one summary, or null (dropped).
+function takeGlobalEvent(event) {
+    const now = Date.now();
+    if (now - eventsStart > RATE_WINDOW_MS) { eventsStart = now; eventsCount = 0; eventsSummarized = false; }
+    if (++eventsCount <= EVENTS_GLOBAL_MAX) return event;
+    if (eventsSummarized) return null;
+    eventsSummarized = true;
+    return {
+        protocol: 'snmp', ip: event.ip, port: event.port, attack_type: 'event_flood', truncated: true,
+        event_count: EVENTS_GLOBAL_MAX,
+        comment: `global SNMP event cap (${EVENTS_GLOBAL_MAX}/min) reached: rest of this minute not logged`
+    };
 }
 
 function rateLimited(ip) {
@@ -121,13 +143,46 @@ function buildTlv(tag, valueBuffer) {
 // sysDescr is one of the first things a scanner fingerprints, and "6.1.0-rpi7"
 // announced a Raspberry Pi — the host's real hardware, and inconsistent with the
 // x86_64 Debian every other protocol claims.
+// Value types a real net-snmp agent returns for the MIB-II system group (a scanner
+// checks the type tag, not only the text): TimeTicks, OBJECT IDENTIFIER, INTEGER.
+function encodeUInt(n) {
+    const bytes = [];
+    do { bytes.unshift(n % 256); n = Math.floor(n / 256); } while (n > 0);
+    if (bytes[0] & 0x80) bytes.unshift(0); // keep it positive
+    return Buffer.from(bytes);
+}
+
+function encodeOidString(oid) {
+    const parts = oid.split('.').map(Number);
+    const out = [parts[0] * 40 + parts[1]];
+    for (const p of parts.slice(2)) {
+        const chunk = [p & 0x7F];
+        for (let v = p >>> 7; v > 0; v >>>= 7) chunk.unshift((v & 0x7F) | 0x80);
+        out.push(...chunk);
+    }
+    return Buffer.from(out);
+}
+
+const SNMP_SYS_OBJECT_ID = '1.3.6.1.4.1.8072.3.2.10'; // net-snmp, Linux
+
+function buildValue(oid, responseValue) {
+    switch (oid) {
+        case '1.3.6.1.2.1.1.2.0': return buildTlv(0x06, encodeOidString(SNMP_SYS_OBJECT_ID));
+        case '1.3.6.1.2.1.1.3.0': return buildTlv(0x43, encodeUInt((hostProfile.uptimeSeconds() * 100) % 4294967296));
+        case '1.3.6.1.2.1.1.5.0': return buildTlv(0x04, Buffer.from(hostProfile.hostname));
+        case '1.3.6.1.2.1.1.7.0': return buildTlv(0x02, encodeUInt(72));
+        case '1.3.6.1.2.1.2.1.0': return buildTlv(0x02, encodeUInt(2));
+        default:                  return buildTlv(0x04, Buffer.from(responseValue));
+    }
+}
+
 function buildSnmpResponse(parseResult, responseValue = `Linux ${hostProfile.hostname} ${hostProfile.kernel} ${hostProfile.kernelVersion} x86_64`) {
     const { versionBytes, communityBytes, requestIdBytes, oidBytesList } = parseResult;
     if (!oidBytesList || oidBytesList.length === 0) return null;
     
     const varbinds = [];
     for (const oidBytes of oidBytesList) {
-        const valBuf = buildTlv(0x04, Buffer.from(responseValue)); // Value: OCTET STRING
+        const valBuf = buildValue(decodeOid(oidBytes), responseValue);
         const varbind = buildTlv(0x30, Buffer.concat([buildTlv(0x06, oidBytes), valBuf]));
         varbinds.push(varbind);
     }
@@ -244,6 +299,8 @@ function start(customPort) {
         const ip = rinfo.address.replace(/^::ffff:/, '');
         if (rateLimited(ip)) return;
         const parseResult = parseSnmp(msg);
+        // UDP has no connection: one budget per datagram, which counts toward the IP's per-minute cap
+        const budget = limits.eventBudget(ip, 'snmp', port);
 
         if (global.activeConnections && global.activeConnections.snmp !== undefined) {
             global.activeConnections.snmp++;
@@ -269,7 +326,7 @@ function start(customPort) {
                 });
             }
 
-            loggerModule.logEvent({
+            const event = {
                 protocol: 'snmp',
                 ip,
                 port,
@@ -277,23 +334,29 @@ function start(customPort) {
                 version,
                 oids: requests,
                 attack_type: 'snmp_request'
-            });
+            };
+            const out = budget.take(event);
+            const final = out && takeGlobalEvent(out);
+            if (final) loggerModule.logEvent(final);
 
-            reporter.report(ip, {
+            if (final === event) reporter.report(ip, {
                 protocol: 'snmp',
                 port,
                 comment: `SNMP query: community="${community}", version=${version}, OIDs=[${oidsStr}]`
             }).catch(() => {});
         } else {
             loggerModule.logger.warn(`Malformed/raw SNMP request from ${ip}`, { protocol: 'snmp', ip });
-            loggerModule.logEvent({
+            const event = {
                 protocol: 'snmp',
                 ip,
                 port,
                 attack_type: 'snmp_probe'
-            });
+            };
+            const out = budget.take(event);
+            const final = out && takeGlobalEvent(out);
+            if (final) loggerModule.logEvent(final);
 
-            reporter.report(ip, {
+            if (final === event) reporter.report(ip, {
                 protocol: 'snmp',
                 port,
                 comment: `Raw/malformed SNMP connection or packet`

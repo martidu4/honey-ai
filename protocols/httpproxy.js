@@ -10,8 +10,16 @@ const config = require('../core/config');
 const loggerModule = require('../core/logger');
 const reporter = require('../core/reporter');
 const backfire = require('../core/backfire');
+const limits = require('../core/limits');
 
 let server = null;
+
+// Log through the connection's event budget; true = logged as is (so it is reported too).
+function emit(socket, event) {
+    const out = socket.budget ? socket.budget.take(event) : event;
+    if (out) loggerModule.logEvent(out);
+    return out === event;
+}
 
 function start(customPort) {
     const cfg = config.protocols.httpproxy;
@@ -34,22 +42,22 @@ function start(customPort) {
             }, 1000);
         }
 
-        loggerModule.logEvent({
+        if (emit(req.socket, {
             protocol: 'httpproxy',
             ip,
             port,
             method: req.method,
             target: cleanTarget(targetUrl),
             attack_type: 'http_proxy_hijack'
-        });
+        })) {
+            reporter.report(ip, {
+                protocol: 'httpproxy',
+                port,
+                comment: `HTTP Proxy hijack attempt: ${req.method} ${targetUrl.substring(0, 100)}`
+            }).catch(() => {});
 
-        reporter.report(ip, {
-            protocol: 'httpproxy',
-            port,
-            comment: `HTTP Proxy hijack attempt: ${req.method} ${targetUrl.substring(0, 100)}`
-        }).catch(() => {});
-
-        backfire.scanAttackerBack(ip);
+            backfire.scanAttackerBack(ip);
+        }
 
         // Serve a fake Squid error page
         res.writeHead(403, { 
@@ -58,6 +66,15 @@ function start(customPort) {
             'X-Cache': 'MISS from squid-proxy'
         });
         res.end(getSquidErrorPage(targetUrl));
+    });
+
+    // Connection cap per IP and an event budget per connection
+    server.on('connection', (socket) => {
+        const ip = (socket.remoteAddress || '').replace(/^::ffff:/, '');
+        const release = limits.acquire(ip, 'httpproxy');
+        if (!release) { socket.destroy(); return; }
+        socket.on('close', release);
+        socket.budget = limits.eventBudget(ip, 'httpproxy', port);
     });
 
     server.on('connect', (req, socket, head) => {
@@ -76,22 +93,22 @@ function start(customPort) {
             }, 1000);
         }
 
-        loggerModule.logEvent({
+        if (emit(socket, {
             protocol: 'httpproxy',
             ip,
             port,
             method: 'CONNECT',
             target: safeTarget,
             attack_type: 'http_proxy_connect'
-        });
+        })) {
+            reporter.report(ip, {
+                protocol: 'httpproxy',
+                port,
+                comment: `HTTP Proxy CONNECT tunnel attempt targeting: ${targetHost.substring(0, 100)}`
+            }).catch(() => {});
 
-        reporter.report(ip, {
-            protocol: 'httpproxy',
-            port,
-            comment: `HTTP Proxy CONNECT tunnel attempt targeting: ${targetHost.substring(0, 100)}`
-        }).catch(() => {});
-
-        backfire.scanAttackerBack(ip);
+            backfire.scanAttackerBack(ip);
+        }
 
         // Terminate connection with a Squid-like HTTP response
         socket.write(

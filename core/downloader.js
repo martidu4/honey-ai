@@ -29,10 +29,44 @@ const MAX_DOWNLOADS_PER_IP_PER_DAY = 5;
 const MAX_CONCURRENT_DOWNLOADS     = 2;
 const MAX_DOWNLOADS_DIR_BYTES      = 1024 * 1024 * 1024; // 1 GB of samples on the Pi's disk
 const MAX_DOWNLOAD_BYTES           = 10 * 1024 * 1024;   // per file
+// Global daily caps (all IPs together) and the folder cap are overridable in config.yaml
+// under `downloader:` (max_global_per_day, max_bytes_per_day, max_dir_bytes).
+const DEFAULT_MAX_GLOBAL_PER_DAY   = 300;
+const DEFAULT_MAX_BYTES_PER_DAY    = 500 * 1024 * 1024;
+function limit(key, fallback) {
+    const v = Number(config.downloader?.[key]);
+    return Number.isFinite(v) && v > 0 ? v : fallback;
+}
 const downloadsPerIP = new Map();
 let activeDownloads = 0;
+let globalDownloadsToday = 0;
+let globalBytesToday = 0;
 
-setInterval(() => downloadsPerIP.clear(), 24 * 3600_000).unref();
+function resetDailyCounters() {
+    downloadsPerIP.clear();
+    globalDownloadsToday = 0;
+    globalBytesToday = 0;
+}
+setInterval(resetDailyCounters, 24 * 3600_000).unref();
+
+// Free space by deleting the oldest samples first instead of switching capture off
+// for good once the folder is full. Files being written (temp_*) are never touched.
+function pruneDownloadsDir(maxBytes, needBytes) {
+    try {
+        const files = fs.readdirSync(DOWNLOADS_DIR, { withFileTypes: true })
+            .filter((e) => e.isFile() && !e.name.startsWith('temp_'))
+            .map((e) => { const st = fs.statSync(path.join(DOWNLOADS_DIR, e.name)); return { name: e.name, size: st.size, mtime: st.mtimeMs }; })
+            .sort((a, b) => a.mtime - b.mtime);
+        let total = getDownloadsDirBytes();
+        for (const f of files) {
+            if (total + needBytes <= maxBytes) break;
+            try { fs.unlinkSync(path.join(DOWNLOADS_DIR, f.name)); total -= f.size; } catch (_) {}
+        }
+        return total + needBytes <= maxBytes;
+    } catch (_) {
+        return false;
+    }
+}
 
 function getDownloadsDirBytes() {
     try {
@@ -299,14 +333,22 @@ async function processDownload(urlString, ip, sourceProtocol = 'ssh') {
         skipReason = `per-IP limit (${MAX_DOWNLOADS_PER_IP_PER_DAY}/day)`;
     } else if (activeDownloads >= MAX_CONCURRENT_DOWNLOADS) {
         skipReason = `${activeDownloads} downloads already running`;
-    } else if (getDownloadsDirBytes() + MAX_DOWNLOAD_BYTES > MAX_DOWNLOADS_DIR_BYTES) {
-        skipReason = 'samples folder quota (1 GB) reached';
+    } else if (globalDownloadsToday >= limit('max_global_per_day', DEFAULT_MAX_GLOBAL_PER_DAY)) {
+        skipReason = 'global daily download limit';
+    } else if (globalBytesToday >= limit('max_bytes_per_day', DEFAULT_MAX_BYTES_PER_DAY)) {
+        skipReason = 'global daily byte limit';
+    } else {
+        const dirCap = limit('max_dir_bytes', MAX_DOWNLOADS_DIR_BYTES);
+        if (getDownloadsDirBytes() + MAX_DOWNLOAD_BYTES > dirCap && !pruneDownloadsDir(dirCap, MAX_DOWNLOAD_BYTES)) {
+            skipReason = 'samples folder quota reached and nothing could be freed';
+        }
     }
     if (skipReason) {
         logger.warn(`Malware download skipped (${skipReason}): ${url.href} (source IP: ${ip})`, { protocol: sourceProtocol });
         return null;
     }
     downloadsPerIP.set(ipKey, (downloadsPerIP.get(ipKey) || 0) + 1);
+    globalDownloadsToday++;
     activeDownloads++;
 
     let currentUrl = url;
@@ -354,6 +396,15 @@ async function processDownload(urlString, ip, sourceProtocol = 'ssh') {
                     throw new Error(`Redirect status ${response.status} returned without Location header`);
                 }
                 const nextUrl = new URL(location, currentUrl.href);
+                // Every hop is a request from this host to a third party: it counts like a download
+                // (per-IP and global), or one command would be a free relay of up to 6 requests.
+                if ((downloadsPerIP.get(ipKey) || 0) >= MAX_DOWNLOADS_PER_IP_PER_DAY ||
+                    globalDownloadsToday >= limit('max_global_per_day', DEFAULT_MAX_GLOBAL_PER_DAY)) {
+                    response.data.destroy();
+                    throw new Error('Redirect hop refused: download quota reached');
+                }
+                downloadsPerIP.set(ipKey, (downloadsPerIP.get(ipKey) || 0) + 1);
+                globalDownloadsToday++;
                 currentUrl = nextUrl;
                 redirectCount++;
                 logger.info(`Following redirect ${redirectCount}/${maxRedirects} to ${currentUrl.href}`, { protocol: sourceProtocol });
@@ -390,6 +441,7 @@ async function processDownload(urlString, ip, sourceProtocol = 'ssh') {
             response.data.on('data', (chunk) => {
                 if (aborted) return;
                 totalBytes += chunk.length;
+                globalBytesToday += chunk.length;
                 if (totalBytes > maxBytes) {
                     aborted = true;
                     clearTimeout(downloadTimeout);
@@ -500,37 +552,50 @@ async function processDownload(urlString, ip, sourceProtocol = 'ssh') {
             }
         }
 
-        // Send Telegram alert
+        // Send Telegram alert. Attacker-controlled text (URL, C2 list) goes in a JSON body,
+        // never in the URL, and is HTML-escaped for parse_mode HTML.
         const telegramToken = process.env.TELEGRAM_TOKEN;
         const telegramChat  = process.env.TELEGRAM_CHAT;
         if (telegramToken && telegramChat) {
             try {
-                let text = `⚠️ *[HoneyAI - Malware Trapped]*\n` +
-                           `• *Origin IP:* \`${ip}\`\n` +
-                           `• *Protocol:* \`${sourceProtocol.toUpperCase()}\`\n` +
-                           `• *Source URL:* \`${url.href}\`\n` +
-                           `• *SHA256:* \`${sha256}\`\n` +
-                           `• *Size:* \`${totalBytes} bytes\`\n`;
-                
+                const esc = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                let text = `⚠️ <b>[HoneyAI - Malware Trapped]</b>\n` +
+                           `• <b>Origin IP:</b> <code>${esc(ip)}</code>\n` +
+                           `• <b>Protocol:</b> <code>${esc(sourceProtocol.toUpperCase())}</code>\n` +
+                           `• <b>Source URL:</b> <code>${esc(url.href.substring(0, 500))}</code>\n` +
+                           `• <b>SHA256:</b> <code>${esc(sha256)}</code>\n` +
+                           `• <b>Size:</b> <code>${totalBytes} bytes</code>\n`;
+
                 if (vtResult) {
                     if (vtResult.status) {
-                        text += `• *VirusTotal:* \`Unknown / ${vtResult.status}\`\n`;
+                        text += `• <b>VirusTotal:</b> <code>Unknown / ${esc(vtResult.status)}</code>\n`;
                     } else {
-                        text += `• *VirusTotal:* \`${vtResult.malicious} malicious / ${vtResult.suspicious} suspicious\`\n`;
+                        text += `• <b>VirusTotal:</b> <code>${vtResult.malicious} malicious / ${vtResult.suspicious} suspicious</code>\n`;
                     }
                 } else {
-                    text += `• *VirusTotal:* \`Not checked\`\n`;
+                    text += `• <b>VirusTotal:</b> <code>Not checked</code>\n`;
                 }
 
                 if (c2Urls.length > 0) {
-                    text += `• *Downstream C2:* ${c2Urls.map(u => `\`${u}\``).join(', ')}\n`;
+                    // Telegram caps a message at 4096 chars: list whole <code> items while they fit
+                    const shown = [];
+                    let len = text.length + 40;
+                    for (const u of c2Urls) {
+                        const item = `<code>${esc(String(u).substring(0, 200))}</code>`;
+                        if (len + item.length + 2 > 3800) break;
+                        shown.push(item);
+                        len += item.length + 2;
+                    }
+                    const more = c2Urls.length - shown.length;
+                    text += `• <b>Downstream C2:</b> ${shown.join(', ')}${more > 0 ? ` … and ${more} more` : ''}\n`;
                 }
-                
+
                 await axios.post(`https://api.telegram.org/bot${telegramToken}/sendMessage`, {
                     chat_id: telegramChat,
                     text,
-                    parse_mode: 'Markdown'
-                });
+                    parse_mode: 'HTML',
+                    disable_web_page_preview: true
+                }, { timeout: 10000 });
             } catch (err) {
                 logger.error(`Failed to send Telegram alert: ${err.message}`);
             }
@@ -597,5 +662,6 @@ module.exports = {
     processDownload,
     getFakeCLIOutput,
     isPrivateIP,
-    convertIPv4Mapped
+    convertIPv4Mapped,
+    _resetDailyCounters: resetDailyCounters
 };

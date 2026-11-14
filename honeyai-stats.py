@@ -39,6 +39,9 @@ _UNSAFE_CHARS = re.compile(r'[<>"\'&\x00-\x1f\x7f]')
 def clean(value):
     return _UNSAFE_CHARS.sub('', str(value))
 
+# An HTTP request line sent to Redis (not Redis' own GET): 'GET /path HTTP/1.1'
+_HTTP_REQUEST = re.compile(r'(GET|POST|PUT|HEAD|DELETE|OPTIONS|PATCH|CONNECT|TRACE) \S+ HTTP/')
+
 def load_events(events_path):
     if not os.path.exists(events_path):
         return []
@@ -174,8 +177,16 @@ def main():
         
         if not ip or ip.startswith('127.') or ip.startswith('192.168.') or ip == '::1' or ip == 'localhost':
             continue
+        # Another protocol spoken to the wrong port (a browser sending HTTP to Redis) is not an attack;
+        # event_flood is the core's summary when a connection or IP passes the event cap
+        if e.get('attack_type') in ('cross_protocol', 'event_flood'):
+            continue
+        if proto == 'redis' and _HTTP_REQUEST.match(str(e.get('input', ''))):
+            continue
 
-        all_ips.append(ip)
+        # The IP ranking leaves out snmp/portscan: their source address can be forged
+        if proto not in ('snmp', 'portscan'):
+            all_ips.append(ip)
         if proto:
             all_protos.append(proto)
 
@@ -198,7 +209,8 @@ def main():
             ssh_ips.add(ip)
             
             # Auth attempts
-            if 'username' in e and ('password' in e or 'password_hash' in e or 'auth_method' in e):
+            # auth_method 'none' is the rejected first try of every login: the password event follows
+            if e.get('auth_method') != 'none' and 'username' in e and ('password' in e or 'password_hash' in e or 'auth_method' in e):
                 ssh_logins += 1
                 u = clean(e.get('username', ''))
                 p = e.get('password')
@@ -214,7 +226,7 @@ def main():
                         ssh_passwords.append(p)
                     ssh_credentials_list.append(f"{u}:{p}")
                 else:
-                    if auth_method == 'password':
+                    if auth_method in ('password', 'keyboard-interactive'):
                         p_disp = p_hash if p_hash else '***'
                         ssh_passwords.append(p_disp)
                     else:

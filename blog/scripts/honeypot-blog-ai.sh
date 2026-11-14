@@ -84,14 +84,16 @@ CANARY_JSON="${CANARY_JSON:-${SCRIPTS_DIR}/.canarytoken-triggers.json}"
 if [[ -f "$CANARY_JSON" ]] && [[ "${CANARY_TRIGGERS:-0}" -gt 0 ]]; then
     export CANARY_JSON
     CANARY_DETAILS=$(python3 <<'CANARY_PY'
-import json, os
+import json, os, re
+# Attacker-controlled text going into the prompt: plain characters only, capped
+clean = lambda v, n: re.sub(r"[^\w .,;:/()+=-]", "", str(v))[:n]
 cj = os.environ.get("CANARY_JSON", "")
 if cj and os.path.isfile(cj):
     d = json.load(open(cj))
     for t in d[-5:]:
-        tt = t.get("token_type", "?")
-        ip = t.get("source_ip", "?")
-        ua = t.get("user_agent", "?")
+        tt = clean(t.get("token_type", "?"), 30)
+        ip = clean(t.get("source_ip", "?"), 45)
+        ua = clean(t.get("user_agent", "?"), 100)
         print(f"  {tt} token from {ip} - user-agent: {ua}")
 CANARY_PY
     )
@@ -130,7 +132,7 @@ TTY_DATA="No TTY sessions"
 
 # === Truncate long data fields to prevent prompt bloat ===
 # (SSH keys in top_commands can be 500+ chars alone)
-truncate_field() { local val="$1"; local max="${2:-200}"; [[ ${#val} -gt $max ]] && echo "${val:0:$max}..." || echo "$val"; }
+truncate_field() { local val="$1"; local max="${2:-200}"; [[ ${#val} -gt $max ]] && { echo "${val:0:$max}..." | iconv -c -f UTF-8 -t UTF-8; } || echo "$val"; }
 TOP_IPS=$(truncate_field "$TOP_IPS" 200)
 TOP_PASS=$(truncate_field "$TOP_PASS" 200)
 GALAH_PATHS=$(truncate_field "$GALAH_PATHS" 200)
@@ -221,8 +223,9 @@ import json, sys
 json.dump({'model': sys.argv[3], 'max_tokens': 4000, 'output_config': {'effort': 'low'},
            'messages': [{'role': 'user', 'content': open(sys.argv[1]).read()}]}, open(sys.argv[2], 'w'))
 JSONEOF
-RESP=$(curl -s --max-time 180 https://api.anthropic.com/v1/messages \
-    -H "x-api-key: ${ANTHROPIC_API_KEY:-}" -H "anthropic-version: 2023-06-01" -H "content-type: application/json" \
+# The key goes to curl as config on stdin (printf is a builtin): never in a process argv
+RESP=$(printf 'header = "x-api-key: %s"\n' "${ANTHROPIC_API_KEY:-}" | curl -s --max-time 180 -K - https://api.anthropic.com/v1/messages \
+    -H "anthropic-version: 2023-06-01" -H "content-type: application/json" \
     -d @"$JSON_TMP" 2>/dev/null) || RESP=""
 AI_CONTENT=$(printf '%s' "$RESP" | python3 -c "
 import sys, json
@@ -409,6 +412,30 @@ rm -f "$E_FILE" 2>/dev/null
 cd "$BLOG_DIR"
 log "Deploying blog to Vercel..."
 export VERCEL_TELEMETRY_DISABLED=1
-vercel --prod --yes >> "$LOG" 2>&1 || log "Vercel deploy failed"
+tg() {
+    curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN:-}/sendMessage" \
+        --data-urlencode "chat_id=${TELEGRAM_CHAT_ID:-}" --data-urlencode "text=$1" \
+        -d parse_mode="HTML" >/dev/null 2>&1 || true
+}
+# If the build fails, today's post goes to quarantine (outside the blog) and the deploy is
+# retried without it: a bad post must not freeze the blog. If it still fails, the post was
+# not the cause and goes back. Before that, one retry with the post in place (a passing vercel
+# failure must not condemn a good post).
+DEPLOY_RETRY_WAIT="${DEPLOY_RETRY_WAIT:-60}"
+QUARANTINE_DIR="${QUARANTINE_DIR:-${SCRIPTS_DIR}/blog-quarantine}"
+if ! vercel --prod --yes >> "$LOG" 2>&1 && { log "Vercel deploy failed: retrying with the post in ${DEPLOY_RETRY_WAIT}s..."; sleep "$DEPLOY_RETRY_WAIT"; ! vercel --prod --yes >> "$LOG" 2>&1; }; then
+    mkdir -p "$QUARANTINE_DIR"
+    mv "$BLOG_FILE" "${QUARANTINE_DIR}/blog-${TODAY}.md"
+    log "Vercel deploy failed: post quarantined in ${QUARANTINE_DIR}/blog-${TODAY}.md, retrying without it"
+    if vercel --prod --yes >> "$LOG" 2>&1; then
+        tg "⚠️ <b>Honeypot Blog</b>: build failed with the AI post ${TODAY}. Post quarantined in ${QUARANTINE_DIR}, blog deployed without it."
+        log "Deployed without today's post"
+        exit 1
+    fi
+    mv "${QUARANTINE_DIR}/blog-${TODAY}.md" "$BLOG_FILE"
+    tg "❌ <b>Honeypot Blog</b>: deploy failed also without the AI post ${TODAY}. Check ${LOG}."
+    log "ERROR: deploy failed also without today's post; post restored"
+    exit 1
+fi
 
 log "=== AI BLOG GENERATION DONE ==="

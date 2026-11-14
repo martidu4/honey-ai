@@ -476,8 +476,13 @@ async function runSuite() {
         _bfCfg.backfire = { enabled: true };
         backfire.resetBackfireCache();
         
-        // Scan a local target first
-        backfire.scanAttackerBack('8.8.8.8'); // public target
+        // The scanner must never reach the network from the suite: stub the socket
+        // connect. The target only has to count as public for isPrivateIP();
+        // 192.88.99.0/24 is an unrouted range.
+        const net = require('net');
+        const _origConnect = net.Socket.prototype.connect;
+        net.Socket.prototype.connect = function () { process.nextTick(() => this.emit('error', new Error('stubbed'))); return this; };
+        backfire.scanAttackerBack('192.88.99.1');
         
         let cooldownActive = false;
         const originalInfo = logger.info;
@@ -488,8 +493,9 @@ async function runSuite() {
             originalInfo(msg, meta);
         };
 
-        backfire.scanAttackerBack('8.8.8.8');
+        backfire.scanAttackerBack('192.88.99.1');
         logger.info = originalInfo; // restore
+        net.Socket.prototype.connect = _origConnect;
 
         if (cooldownActive) {
             console.log(chalk.green('  [Backfire Rate Limiter PASS] Cooldown successfully enforced.'));

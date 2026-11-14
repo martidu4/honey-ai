@@ -75,6 +75,16 @@ TELEGRAM_BOT_TOKEN=your_bot_token
 TELEGRAM_CHAT_ID=your_chat_id
 ```
 
+Optional variables (Docker Compose reads them from `.env`):
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `HTTP_BIND` | `0.0.0.0` | Host address the web port is published on. Set `127.0.0.1` when a reverse proxy (Caddy) on the same host fronts it. |
+| `HONEYAI_DNS` | host resolvers | Used by `scripts/setup-iptables-portscan.sh`: space-separated DNS resolver IPs the container uses (`HONEYAI_DNS="192.0.2.53 192.0.2.54"`). Default: non-loopback nameservers from the host `resolv.conf`; the script warns if it finds none. Private ranges are otherwise dropped on egress; these stay allowed. |
+| `HONEYAI_SUBNET` | `172.30.50.0/24` | Used by `scripts/setup-iptables-portscan.sh`: subnet of the honeypot Docker network the egress rules apply to. Change it if you change the subnet in `docker-compose.yml`. |
+| `HONEYAI_TAILSCALE_IF` | `tailscale0` | Used by `scripts/setup-iptables-portscan.sh`: Tailscale interface. New connections from the honeypot subnet towards it are dropped in the `mangle` table (chain `HONEYAI-TAILNET`), because Tailscale's `ts-forward` would otherwise accept them before `DOCKER-USER`. The `HONEYAI_DNS` resolvers and the external Ollama from `config.yaml` stay allowed. |
+| `HONEYAI_EDGE_SECRET` | empty (off) | Shared secret the reverse proxy sends in the `X-HoneyAI-Edge` header. With it set, the app trusts `X-Real-IP` from that proxy to get the real client IP; without it, behaviour is unchanged. Put the same value in the Caddy `header_up X-HoneyAI-Edge` lines. |
+
 ### Step 3: Port Forwarding (iptables)
 
 HoneyAI listens on high ports (non-privileged). To receive traffic on standard ports, use iptables to redirect:
@@ -203,9 +213,9 @@ sudo ./scripts/setup-iptables-portscan.sh
 ```
 This script:
 - Sets up custom `iptables` rules in the host `INPUT` chain to log TCP SYN packets targeting bait ports (SSH, FTP, MySQL, Samba, etc.) with the `PORTSCAN:` prefix to `/var/log/syslog`.
-- Sets up egress rules in the `DOCKER-USER` chain. This locks down outbound traffic from the honeypot container (`172.30.50.10`), allowing only replies (ESTABLISHED), DNS queries (port 53), and HTTPS (port 443) for reporting and notifications.
+- Sets up egress rules in the `DOCKER-USER` chain (a denylist). New connections from the honeypot container (`172.30.50.10`) to private ranges, VPN (CGNAT/Tailscale), link-local and loopback are cut; public destinations stay allowed (reports, notifications, malware sample downloads). Exceptions, each to a single host: replies (ESTABLISHED), the `HONEYAI_DNS` resolvers, and the external Ollama from `config.yaml`. The same exceptions apply in the `HONEYAI-TAILNET` chain of the `mangle` table, which blocks the path to the Tailscale interface.
 - Does **not** change the permissions of `/var/log/syslog` (it stays `root:adm 0640`). The container reads it through `group_add` in `docker-compose.yml`, which uses the GID of the host `adm` group (normally `4`; check with `getent group adm` and set `ADM_GID` in `.env` if it differs). If an older version of this script made the file world-readable, restore it with `sudo chmod 640 /var/log/syslog`.
-- Never flushes the `INPUT` chain: it only manages its own `HONEYAI-INPUT`, `HONEYAI-PORTSCAN` and `HONEYAI-EGRESS` chains, so it is safe to re-run.
+- Never flushes the `INPUT` chain: it only manages its own `HONEYAI-INPUT`, `HONEYAI-PORTSCAN`, `HONEYAI-EGRESS` and `HONEYAI-TAILNET` chains, so it is safe to re-run.
 
 ---
 

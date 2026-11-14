@@ -251,10 +251,15 @@ Every path is an environment variable with a default, so the scripts run unchang
 | `SURICATA_LOG` | `/var/log/suricata/eve.json` | publish, suricata-stats.py |
 | `COUNTRY_STATS_SCRIPT` | `$SCRIPTS_DIR/generate-country-stats.sh` (step skipped if missing) | publish |
 | `GRADUATED_FILE` | `$SCRIPTS_DIR/honeypot-graduated.txt` | graduate |
+| `WHITELIST_FILE` | `$SCRIPTS_DIR/graduate-whitelist.txt` (own IPs that must never be graduated) | graduate |
+| `IPSET_SAVE` | `$SCRIPTS_DIR/honeypot-graduated.ipset` (saved set, restored if the ipset is missing) | graduate |
+| `QUARANTINE_DIR` | `$SCRIPTS_DIR/blog-quarantine` (post moved here if the deploy fails twice with it and works without it) | publish, blog-ai |
+| `DEPLOY_RETRY_WAIT` | `60` (seconds to wait before retrying the deploy once with the post in place) | publish, blog-ai |
+| `HONEYPOT_PORTS` | `21 22 23 25 80 139 161 445 1433 2222 2224 3306 3389 5900 6379 8000 8081 8085 9418` (space-separated; only alerts to these destination ports, or replies from them to a public address, count) | suricata-stats.py |
 | `AI_MODEL`, `OLLAMA_MODEL`, `OLLAMA_URL` | `claude-haiku-5-5`, `qwen2.5:1.5b`, `http://localhost:11434` | blog-ai |
 
 ### scripts/honeypot-graduate.sh
-Monitors repeat offenders. When an IP exceeds a threshold of attacks, it gets "graduated" to a permanent blocklist (via CrowdSec or iptables).
+Monitors repeat offenders. When an IP exceeds a threshold of attacks, it gets "graduated" to a temporary blocklist: an ipset (`honeypot-graduated`) whose entries expire after 24 days (the longest timeout ipset allows). Private, loopback and `WHITELIST_FILE` IPs, and `cross_protocol` / `event_flood` events, are never graduated. Only IPv4 is graduated (IPv6 is skipped). The firewall rule is `-m set --match-set honeypot-graduated src -m conntrack --ctdir ORIGINAL -j DROP`: packets the graduated IP sends are dropped, also on connections already open, while replies to connections this host opens still pass. The rule needs the `ip_set` and `xt_set` kernel modules and the `ipset` tool; if rules are saved with `netfilter-persistent` they also need `ipset-persistent`, or the restore at boot fails. Bad lines in `WHITELIST_FILE` are logged and skipped.
 
 ### Setting Up the Pipeline
 

@@ -6,7 +6,7 @@
 const zlib = require('zlib');
 const crypto = require('crypto');
 const { Readable } = require('stream');
-const { logger } = require('./logger');
+const { logger, proxyContext } = require('./logger');
 
 // ─── 1. Dynamic GZIP Bomb Streamer ──────────────────────────────────────────
 let activeBombs = 0;
@@ -145,7 +145,9 @@ function generateWebMaze(req, res) {
     if (baseName.includes('.')) {
         const fileMatch = MAZE_FILES.find(f => f.name.toLowerCase() === baseName.toLowerCase());
         if (fileMatch) {
-            if (fileMatch.isBomb) {
+            // No bombs through the Vercel proxy (a third-party <img> would make the Pi upload
+            // ~5 MB per request): proxied requests get the generic fake content below instead
+            if (fileMatch.isBomb && !proxyContext.getStore()) {
                 return streamGzipBomb(res, baseName);
             } else if (fileMatch.isRealBinary) {
                 const fs = require('fs');

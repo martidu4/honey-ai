@@ -18,9 +18,17 @@ const traps    = require('../core/traps');
 const backfire = require('../core/backfire');
 const { sleep } = require('../core/jitter');
 const hostProfile = require('../core/hostProfile');
-const { safeRegexMatch, normalizeIP } = require('../core/utils');
+const { safeRegexMatch, normalizeIP, pruneDir, bulk } = require('../core/utils');
+const limits   = require('../core/limits');
 
 // ─── Protocol definitions ─────────────────────────────────────────────────────
+// Redis INFO body: the bulk length is computed from it (a hardcoded $169 for 243 bytes was a giveaway)
+const REDIS_INFO = '# Server\r\nredis_version:7.2.4\r\nredis_mode:standalone\r\nos:Linux 6.1.0 x86_64\r\narch_bits:64\r\ntcp_port:6379\r\nuptime_in_seconds:864000\r\nuptime_in_days:10\r\n\r\n# Clients\r\nconnected_clients:3\r\n\r\n# Memory\r\nused_memory:1048576\r\nused_memory_human:1.00M\r\n';
+
+// Request line of a browser sent to a line protocol by a web page. Needs " HTTP/":
+// a bare "GET key" is a valid Redis inline command.
+const HTTP_REQUEST_LINE = /^(GET|POST|HEAD|PUT|OPTIONS|DELETE|PATCH|CONNECT) \S+ HTTP\//;
+
 const PROTOCOLS = {
     ftp: {
         key:        'ftp',
@@ -72,7 +80,8 @@ const PROTOCOLS = {
         port:       23,
         // IAC DO SUPPRESS-GO-AHEAD, IAC WILL ECHO — proper telnet negotiation for nmap
         // LOW-03: Matches Debian ident from SSH to avoid cross-protocol fingerprinting
-        banner:     '\xff\xfd\x03\xff\xfb\x01\r\nDebian GNU/Linux 12\r\n\r\nlogin: ',
+        // Raw bytes: written as a string, 0xff went out as UTF-8 (c3 bf), a giveaway
+        banner:     Buffer.concat([Buffer.from([0xff, 0xfd, 0x03, 0xff, 0xfb, 0x01]), Buffer.from('\r\nDebian GNU/Linux 12\r\n\r\nlogin: ')]),
         prompt:     '$ ',
         categories: '23,18'
     },
@@ -111,19 +120,19 @@ const PROTOCOLS = {
         // Redis uses request-response: hardcoded responses for known commands
         hardcoded: {
             'PING':     '+PONG\r\n',
-            'INFO':     '$169\r\n# Server\r\nredis_version:7.2.4\r\nredis_mode:standalone\r\nos:Linux 6.1.0 x86_64\r\narch_bits:64\r\ntcp_port:6379\r\nuptime_in_seconds:864000\r\nuptime_in_days:10\r\n\r\n# Clients\r\nconnected_clients:3\r\n\r\n# Memory\r\nused_memory:1048576\r\nused_memory_human:1.00M\r\n\r\n',
+            'INFO':     bulk(REDIS_INFO),
             'CONFIG':   '-ERR unknown command\r\n',
             'AUTH':     '-ERR Client sent AUTH, but no password is set\r\n',
             'SELECT':   '+OK\r\n',
             'QUIT':     '+OK\r\n',
             'COMMAND':  '+OK\r\n',
-            'KEYS':     '*5\r\n$13\r\nsession:admin\r\n$11\r\nuser:admin\r\n$13\r\nconfig:dbpass\r\n$17\r\napi_key:production\r\n$14\r\nbackup:latest\r\n',
+            'KEYS':     '*5\r\n' + ['session:admin', 'user:admin', 'config:dbpass', 'api_key:production', 'backup:latest'].map(bulk).join(''),
             'CLIENT':   '$0\r\n\r\n',
-            'CLUSTER':  '$19\r\ncluster_enabled:0\r\n',
+            'CLUSTER':  bulk('cluster_enabled:0'),
             'DBSIZE':   ':5\r\n',
             'FLUSHALL': '+OK\r\n',
             'FLUSHDB':  '+OK\r\n',
-            'RANDOMKEY':'$13\r\nsession:admin\r\n',
+            'RANDOMKEY':bulk('session:admin'),
             'TIME':     '*2\r\n$10\r\n1718534400\r\n$6\r\n123456\r\n',
             'TYPE':     '+string\r\n'
         }
@@ -161,6 +170,7 @@ const mysqlActiveByIP = new Map();
 const MAX_MYSQL_EXFIL_CHUNKS = 4096; // 1-byte packets would cost far more heap than their size
 const MAX_MYSQL_EXFIL = 3; // global simultaneous infile-exfil sessions (memory cap)
 let mysqlExfilActive = 0;
+const MAX_EXFIL_DIR_BYTES = 200 * 1024 * 1024; // logs/exfiltrated total (each file <= 4 MB, see exfil limit)
 
 setInterval(() => CONNECTION_COUNTS.clear(), 60 * 1000).unref(); // Reset every minute
 
@@ -182,6 +192,17 @@ function getRateLimitStatus(protoKey, ip) {
         return 2; // Silent block
     }
     return 0; // Allowed
+}
+
+// MySQL greeting with a fresh 20-byte printable salt per connection, like mysqld
+// (the fixed "12345678" + "123456789012" salt fingerprinted the honeypot).
+function mysqlGreeting() {
+    const pkt = Buffer.from(PROTOCOLS.mysql.banner);
+    const salt = crypto.randomBytes(20);
+    for (let i = 0; i < salt.length; i++) salt[i] = 33 + (salt[i] % 94);
+    salt.copy(pkt, 16, 0, 8);   // auth-plugin-data part 1
+    salt.copy(pkt, 43, 8, 20);  // auth-plugin-data part 2
+    return pkt;
 }
 
 function start() {
@@ -233,6 +254,14 @@ function startServer(proto, port) {
             return;
         }
 
+        // Simultaneous connections per IP (core/limits.js)
+        const release = limits.acquire(ip, proto.key);
+        if (!release) {
+            socket.destroy();
+            return;
+        }
+        socket.on('close', release);
+
         if (proto.key === 'mysql') {
             if (mysqlActive >= MAX_MYSQL_CONNECTIONS) {
                 socket.destroy();
@@ -261,7 +290,15 @@ function startServer(proto, port) {
         socket.on('error',   () => {});
 
         // Send banner
-        if (proto.banner) socket.write(proto.banner);
+        if (proto.banner) socket.write(proto.key === 'mysql' ? mysqlGreeting() : proto.banner);
+
+        // Event cap per connection and per IP/minute (core/limits.js): true = logged as usual
+        const budget = limits.eventBudget(ip, proto.key, port);
+        function logCapped(event) {
+            const out = budget.take(event);
+            if (out) logEvent(out);
+            return out === event;
+        }
 
         // ── Command queue — ensures AI responses are sequential ────────────
         let processing = false;
@@ -348,8 +385,8 @@ function startServer(proto, port) {
                 if (proto.key === 'redis' && (cmdKey === 'MONITOR' || cmdKey === 'SUBSCRIBE')) {
 
                     logger.warn(`Redis MONITOR flood triggered from ${ip}`, { protocol: 'redis', ip });
-                    
-                    logEvent({
+
+                    logCapped({
                         protocol: 'redis',
                         ip,
                         port,
@@ -393,11 +430,11 @@ function startServer(proto, port) {
                     if (cmd === 'GET') {
                         const key = (parts[1] || '').toLowerCase();
                         const KNOWN_KEYS = {
-                            'session:admin': '$36\r\n{"user":"admin","role":"superadmin","token":"abc"}\r\n',
-                            'user:admin': '$28\r\n{"name":"admin","level":"root"}\r\n',
-                            'config:dbpass': '$22\r\nPostgres!Pr0d#2024@db1\r\n',
-                            'api_key:production': '$40\r\nsk_live_51abc123def456ghi789jkl012mno345\r\n',
-                            'backup:latest': '$19\r\n2024-06-15T03:00:00Z\r\n'
+                            'session:admin': bulk('{"user":"admin","role":"superadmin","token":"abc"}'),
+                            'user:admin': bulk('{"name":"admin","level":"root"}'),
+                            'config:dbpass': bulk('Postgres!Pr0d#2024@db1'),
+                            'api_key:production': bulk('sk_live_51abc123def456ghi789jkl012mno345'),
+                            'backup:latest': bulk('2024-06-15T03:00:00Z')
                         };
                         const resp = KNOWN_KEYS[key] || '$-1\r\n';
                         if (!socket.destroyed) socket.write(resp);
@@ -444,7 +481,7 @@ function startServer(proto, port) {
 
                     if (isSQLi) {
                         logger.warn(`MySQL SQL Injection tarpit triggered from ${ip} with query: "${line.substring(0, 100)}"`, { protocol: 'mysql', ip });
-                        logEvent({
+                        logCapped({
                             protocol: 'mysql',
                             ip,
                             port,
@@ -508,10 +545,18 @@ function startServer(proto, port) {
 
         // ── Redis RESP variables ───────────────────────────────────────────
         let redisBuffer = '';
+        let redisFirst = true; // first command of the connection: browser (HTTP/TLS) check (also FTP, Telnet, SMTP)
 
         // ── SMTP state variables ───────────────────────────────────────────
+        // DATA keeps only the logged head plus counters: `+=` of short lines built a
+        // string chain of ~28 MB of heap per 1 MB message.
+        const SMTP_DATA_MAX_BYTES = 1048576; // 1MB limit
+        const SMTP_DATA_MAX_LINES = 100000;  // ~10 bytes per line at 1 MB; real mail lines are ~76
         let smtpDataMode = false;
-        let smtpDataBuffer = '';
+        let smtpDataHead = '';
+        let smtpDataBytes = 0;
+        let smtpDataLines = 0;
+        let smtpClosed = false;
 
         // ── Telnet state variables ──────────────────────────────────────────
         let telnetBuffer = Buffer.alloc(0);
@@ -521,23 +566,41 @@ function startServer(proto, port) {
 
         function processRedisCommand(line) {
             const safeInput = sanitizeForLog(line);
-            logger.info(`Command: "${safeInput}"`, { protocol: 'redis', ip });
 
-            logEvent({
+            if (logCapped({
                 protocol: 'redis',
                 ip,
                 port,
                 input: safeInput.substring(0, 200)
-            });
+            })) {
+                logger.info(`Command: "${safeInput}"`, { protocol: 'redis', ip });
 
-            reporter.report(ip, {
-                protocol: 'redis',
+                reporter.report(ip, {
+                    protocol: 'redis',
+                    port,
+                    comment: `Redis unauthorized command: "${safeInput.substring(0, 100)}"`,
+                    categories: proto.categories
+                }).catch(() => {});
+            }
+
+            // Real copy: a substring would keep the whole (up to 64 KB) line alive in the queue
+            enqueue(Buffer.from(line.slice(0, 512)).toString());
+        }
+
+        // A browser sent to this port by a web page (HTTP request or TLS hello) is not a Redis
+        // (FTP, Telnet, SMTP) attacker: one event, no report, close — like the real service on "POST"/"Host:".
+        function redisCrossProtocol(input) {
+            logger.info(`Cross-protocol request (browser?) on ${proto.key} port, closing without report`, { protocol: proto.key, ip });
+            logCapped({
+                protocol: proto.key,
+                ip,
                 port,
-                comment: `Redis unauthorized command: "${safeInput.substring(0, 100)}"`,
-                categories: proto.categories
-            }).catch(() => {});
-
-            enqueue(line.substring(0, 512));
+                attack_type: 'cross_protocol',
+                input
+            });
+            redisBuffer = '';
+            lineBuffer = '';
+            socket.destroy();
         }
 
         function processShellLine(line) {
@@ -545,25 +608,26 @@ function startServer(proto, port) {
 
             // Log with sanitized input (strip control chars to prevent log injection)
             const safeInput = sanitizeForLog(line);
-            logger.info(`Command: "${safeInput}"`, { protocol: proto.key, ip });
 
-            logEvent({
+            if (logCapped({
                 protocol: proto.key,
                 ip,
                 port,
                 input: safeInput.substring(0, 200)
-            });
+            })) {
+                logger.info(`Command: "${safeInput}"`, { protocol: proto.key, ip });
 
-            // Report after first real command
-            reporter.report(ip, {
-                protocol: proto.key,
-                port,
-                comment: `${proto.key.toUpperCase()} unauthorized access: "${safeInput.substring(0, 100)}"`,
-                categories: proto.categories
-            }).catch(() => {});
+                // Report after first real command
+                reporter.report(ip, {
+                    protocol: proto.key,
+                    port,
+                    comment: `${proto.key.toUpperCase()} unauthorized access: "${safeInput.substring(0, 100)}"`,
+                    categories: proto.categories
+                }).catch(() => {});
+            }
 
             // Enqueue for sequential AI processing
-            enqueue(line.substring(0, 512)); // Cap input to AI at 512 chars
+            enqueue(Buffer.from(line.slice(0, 512)).toString()); // Cap input to AI at 512 chars (real copy, see above)
         }
 
         // ── Data handler — accumulate by line, don't call AI per raw chunk ─
@@ -634,6 +698,10 @@ function startServer(proto, port) {
 
             // Redis RESP state machine interceptor
             if (proto.key === 'redis') {
+                if (redisFirst && redisBuffer.length === 0 && data[0] === 0x16) { // TLS handshake record
+                    redisCrossProtocol(`TLS ${data.subarray(0, 16).toString('hex')}`);
+                    return;
+                }
                 if (redisBuffer.length + data.length > 65536) {
                     logger.warn(`Redis input overflow from ${ip}, disconnecting`, { protocol: 'redis', ip });
                     socket.destroy();
@@ -699,6 +767,7 @@ function startServer(proto, port) {
                         redisBuffer = redisBuffer.slice(idx);
                         const commandLine = args.join(' ');
                         if (commandLine.length > 0) {
+                            redisFirst = false;
                             processRedisCommand(commandLine);
                         }
                     } else {
@@ -709,6 +778,11 @@ function startServer(proto, port) {
                         redisBuffer = redisBuffer.slice(newlineIdx + 1);
 
                         if (line.length > 0) {
+                            if (redisFirst && HTTP_REQUEST_LINE.test(line)) {
+                                redisCrossProtocol(sanitizeForLog(line).substring(0, 200));
+                                return;
+                            }
+                            redisFirst = false;
                             processRedisCommand(line);
                         }
                     }
@@ -718,6 +792,7 @@ function startServer(proto, port) {
 
             // SMTP state machine interceptor
             if (proto.key === 'smtp') {
+                if (smtpClosed) return;
                 if (lineBuffer.length + data.length > 65536) {
                     logger.warn(`SMTP input overflow from ${ip}, disconnecting`, { protocol: 'smtp', ip });
                     socket.destroy();
@@ -733,58 +808,76 @@ function startServer(proto, port) {
                     if (smtpDataMode) {
                         if (line.trim() === '.') {
                             smtpDataMode = false;
-                            logger.info(`SMTP Mail Data received (${smtpDataBuffer.length} bytes)`, { protocol: 'smtp', ip });
-                            
-                            logEvent({
+                            logger.info(`SMTP Mail Data received (${smtpDataBytes} bytes)`, { protocol: 'smtp', ip });
+
+                            logCapped({
                                 protocol: 'smtp',
                                 ip,
                                 port,
                                 attack_type: 'smtp_mail_data_received',
-                                input: smtpDataBuffer.substring(0, 500)
+                                input: smtpDataHead
                             });
 
                             socket.write('250 2.0.0 Ok: queued as ' + crypto.randomBytes(8).toString('hex').toUpperCase() + '\r\n');
-                            smtpDataBuffer = '';
+                            smtpDataHead = '';
                         } else {
-                            if (smtpDataBuffer.length + line.length > 1048576) { // 1MB limit
+                            smtpDataBytes += Buffer.byteLength(line) + 1;
+                            smtpDataLines++;
+                            if (smtpDataBytes > SMTP_DATA_MAX_BYTES || smtpDataLines > SMTP_DATA_MAX_LINES) {
                                 logger.warn(`SMTP mail data limit exceeded from ${ip}, disconnecting`, { protocol: 'smtp', ip });
+                                smtpClosed = true; // rest of the input is ignored until the client closes
+                                smtpDataMode = false;
+                                smtpDataHead = '';
+                                lineBuffer = '';
                                 if (!socket.destroyed) {
                                     socket.write('552 Message size exceeds fixed maximum message size\r\n');
                                     socket.end();
                                 }
                                 return;
                             }
-                            smtpDataBuffer += line + '\n';
+                            if (smtpDataHead.length < 500) {
+                                // Real copy: a slice would pin the whole input chunk
+                                smtpDataHead = Buffer.from((smtpDataHead + line + '\n').slice(0, 500)).toString();
+                            }
                         }
                     } else {
                         const cmdLine = line.trim();
                         if (cmdLine.length === 0) continue;
 
+                        if (redisFirst && HTTP_REQUEST_LINE.test(cmdLine)) {
+                            redisCrossProtocol(sanitizeForLog(cmdLine).substring(0, 200));
+                            return;
+                        }
+                        redisFirst = false;
+
                         const cmdKey = cmdLine.split(/\s/)[0].toUpperCase();
                         
                         if (cmdKey === 'DATA') {
                             smtpDataMode = true;
-                            smtpDataBuffer = '';
+                            smtpDataHead = '';
+                            smtpDataBytes = 0;
+                            smtpDataLines = 0;
                             socket.write('354 Start mail input; end with <CR><LF>.<CR><LF>\r\n');
                         } else {
                             const safeInput = sanitizeForLog(cmdLine);
-                            logger.info(`Command: "${safeInput}"`, { protocol: 'smtp', ip });
 
-                            logEvent({
+                            if (logCapped({
                                 protocol: 'smtp',
                                 ip,
                                 port,
                                 input: safeInput.substring(0, 200)
-                            });
+                            })) {
+                                logger.info(`Command: "${safeInput}"`, { protocol: 'smtp', ip });
 
-                            reporter.report(ip, {
-                                protocol: 'smtp',
-                                port,
-                                comment: `SMTP abuse detected: "${safeInput.substring(0, 100)}"`,
-                                categories: proto.categories
-                            }).catch(() => {});
+                                reporter.report(ip, {
+                                    protocol: 'smtp',
+                                    port,
+                                    comment: `SMTP abuse detected: "${safeInput.substring(0, 100)}"`,
+                                    categories: proto.categories
+                                }).catch(() => {});
+                            }
 
-                            enqueue(cmdLine.substring(0, 512));
+                            enqueue(Buffer.from(cmdLine.slice(0, 512)).toString()); // real copy, see processShellLine
                         }
                     }
                 }
@@ -815,7 +908,7 @@ function startServer(proto, port) {
 
                                 logger.warn(`Git clone attempt for ${sanitizeForLog(repoName)} from ${ip} -> triggering Infinite Clone tarpit`, { protocol: 'git', ip });
                                 
-                                logEvent({
+                                logCapped({
                                     protocol: 'git',
                                     ip,
                                     port,
@@ -917,7 +1010,7 @@ function startServer(proto, port) {
                             const mysqlUsername = nullTermIdx > 32 ? packet.slice(32, nullTermIdx).toString('utf8') : 'unknown';
 
                             logger.info(`MySQL auth from user "${sanitizeForLog(mysqlUsername)}"`, { protocol: 'mysql', ip });
-                            logEvent({
+                            logCapped({
                                 protocol: 'mysql',
                                 ip,
                                 port,
@@ -945,15 +1038,15 @@ function startServer(proto, port) {
                             if (packet.length >= 1 && packet[0] === 0x03) {
                                 const query = packet.slice(1).toString('utf8').trim();
                                 const queryLower = query.toLowerCase();
-                                logger.info(`MySQL COM_QUERY query: "${sanitizeForLog(query)}"`, { protocol: 'mysql', ip });
-
-                                logEvent({
+                                if (logCapped({
                                     protocol: 'mysql',
                                     ip,
                                     port,
                                     input: query.substring(0, 200),
                                     attack_type: 'mysql_query'
-                                });
+                                })) {
+                                    logger.info(`MySQL COM_QUERY query: "${sanitizeForLog(query)}"`, { protocol: 'mysql', ip });
+                                }
 
                                 const seq = mysqlSeqNum + 1;
 
@@ -1072,7 +1165,7 @@ function startServer(proto, port) {
                                     mysqlExfilFile = Math.random() > 0.5 ? '/etc/passwd' : 'C:\\Windows\\win.ini';
                                     logger.warn(`MySQL Rogue INFILE triggered by: "${query.substring(0, 80)}" from ${ip}`, { protocol: 'mysql', ip });
 
-                                    logEvent({
+                                    logCapped({
                                         protocol: 'mysql',
                                         ip,
                                         port,
@@ -1133,7 +1226,7 @@ function startServer(proto, port) {
                                 const errMsg = packet.length >= 4 ? packet.slice(3).toString('utf8') : 'Unknown error';
                                 logger.warn(`MySQL client rejected Rogue Server infile request (error code ${errCode}): ${sanitizeForLog(errMsg)}`, { protocol: 'mysql', ip });
 
-                                logEvent({
+                                logCapped({
                                     protocol: 'mysql',
                                     ip,
                                     port,
@@ -1169,7 +1262,8 @@ function startServer(proto, port) {
                                 mysqlFileSize += payload.length;
                             } else {
                                 // EOF received (length 0)
-                                const exfilContent = Buffer.concat(mysqlFileChunks, mysqlFileSize).toString('utf8');
+                                // Raw bytes: decoding binary as UTF-8 tripled the file (4 MB in, 12 MB on disk)
+                                const exfilContent = Buffer.concat(mysqlFileChunks, mysqlFileSize);
                                 logger.warn(`MySQL Rogue Server exfiltrated ${mysqlFileSize} bytes from ${ip} (${mysqlExfilFile})`, { protocol: 'mysql', ip });
 
                                 // Save to disk securely
@@ -1181,9 +1275,11 @@ function startServer(proto, port) {
                                 const cleanIp = ip.replace(/:/g, '_').substring(0, 50);
                                 const cleanFilename = sanitizeFilename.substring(0, 100);
                                 const savePath = path.join(exfilDir, `${cleanIp}_${cleanFilename}.txt`);
-                                fs.writeFileSync(savePath, exfilContent, 'utf8');
+                                // Folder cap: the oldest captures make room, capture never stops
+                                pruneDir(exfilDir, MAX_EXFIL_DIR_BYTES - mysqlFileSize);
+                                fs.writeFileSync(savePath, exfilContent);
 
-                                logEvent({
+                                logCapped({
                                     protocol: 'mysql',
                                     ip,
                                     port,
@@ -1232,6 +1328,14 @@ function startServer(proto, port) {
                 const line = lineBuffer.slice(0, newlineIdx).replace(/\r$/, '');
                 lineBuffer = lineBuffer.slice(newlineIdx + 1);
 
+                if (redisFirst && line.trim().length > 0) {
+                    if (HTTP_REQUEST_LINE.test(line)) {
+                        redisCrossProtocol(sanitizeForLog(line).substring(0, 200));
+                        return;
+                    }
+                    redisFirst = false;
+                }
+
                 if (proto.key === 'telnet' && telnetState !== 'authenticated') {
                     const trimmed = line.trim();
                     if (telnetState === 'awaitingUsername') {
@@ -1248,7 +1352,7 @@ function startServer(proto, port) {
                         }
                         if (socket.destroyed) return;
                         logger.info(`Telnet authentication successful for user "${sanitizeForLog(telnetUsername)}"`, { protocol: 'telnet', ip });
-                        logEvent({
+                        logCapped({
                             protocol: 'telnet',
                             ip,
                             port,
@@ -1327,6 +1431,15 @@ function startVncServer(proto, port) {
             return;
         }
 
+        const release = limits.acquire(ip, 'vnc');
+        if (!release) {
+            socket.destroy();
+            return;
+        }
+        socket.on('close', release);
+        const budget = limits.eventBudget(ip, 'vnc', port);
+        const logCapped = (event) => { const out = budget.take(event); if (out) logEvent(out); return out === event; };
+
         const count = CONNECTION_COUNTS.get(`vnc:${ip}`) || 0;
         logger.info(`New VNC connection (${count} this minute)`, { protocol: 'vnc', ip });
 
@@ -1363,7 +1476,7 @@ function startVncServer(proto, port) {
                         const hashHex = response.toString('hex');
                         logger.info(`VNC login attempt. Response: ${hashHex}`, { protocol: 'vnc', ip });
 
-                        logEvent({
+                        logCapped({
                             protocol: 'vnc',
                             ip,
                             port,
@@ -1421,8 +1534,7 @@ function startVncServer(proto, port) {
                             const downFlag = data[1];
                             const keysym = data.readUInt32BE(4);
                             const keyChar = keysym < 128 ? String.fromCharCode(keysym) : `Keysym:0x${keysym.toString(16)}`;
-                            logger.info(`VNC Keypress detected: down=${downFlag} key="${keyChar}"`, { protocol: 'vnc', ip });
-                            logEvent({
+                            if (logCapped({
                                 protocol: 'vnc',
                                 ip,
                                 port,
@@ -1430,7 +1542,9 @@ function startVncServer(proto, port) {
                                 down: downFlag,
                                 keysym: keysym.toString(16),
                                 key_char: keyChar
-                            });
+                            })) {
+                                logger.info(`VNC Keypress detected: down=${downFlag} key="${keyChar}"`, { protocol: 'vnc', ip });
+                            }
                         }
                     } else if (msgType === 5) {
                         // PointerEvent (6 bytes)
@@ -1496,6 +1610,15 @@ function startRdpServer(proto, port) {
             return;
         }
 
+        const release = limits.acquire(ip, 'rdp');
+        if (!release) {
+            socket.destroy();
+            return;
+        }
+        socket.on('close', release);
+        const budget = limits.eventBudget(ip, 'rdp', port);
+        const logCapped = (event) => { const out = budget.take(event); if (out) logEvent(out); return out === event; };
+
         const count = CONNECTION_COUNTS.get(`rdp:${ip}`) || 0;
         logger.info(`New RDP connection (${count} this minute)`, { protocol: 'rdp', ip });
 
@@ -1514,22 +1637,22 @@ function startRdpServer(proto, port) {
                         username = cookieMatch[1].trim();
                     }
 
-                    logger.info(`RDP connection request from ${ip} for user "${sanitizeForLog(username)}"`, { protocol: 'rdp', ip });
-
-                    logEvent({
+                    if (logCapped({
                         protocol: 'rdp',
                         ip,
                         port,
                         event_type: 'rdp_connection_request',
                         username
-                    });
+                    })) {
+                        logger.info(`RDP connection request from ${ip} for user "${sanitizeForLog(username)}"`, { protocol: 'rdp', ip });
 
-                    reporter.report(ip, {
-                        protocol: 'rdp',
-                        port,
-                        comment: `RDP connection attempt for user "${sanitizeForLog(username)}"`,
-                        categories: '15,14'
-                    }).catch(() => {});
+                        reporter.report(ip, {
+                            protocol: 'rdp',
+                            port,
+                            comment: `RDP connection attempt for user "${sanitizeForLog(username)}"`,
+                            categories: '15,14'
+                        }).catch(() => {});
+                    }
 
                     // Send Connection Confirm
                     const confirm = Buffer.from([

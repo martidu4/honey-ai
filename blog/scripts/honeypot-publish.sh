@@ -353,10 +353,34 @@ fi
 # ============================================================
 cd "$BLOG_DIR"
 
+tg() {
+    curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" \
+        --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+        --data-urlencode "text=$1" \
+        -d parse_mode="HTML" > /dev/null 2>&1 || true
+}
+
 log "Deploying a Vercel..."
 export VERCEL_TELEMETRY_DISABLED=1
-vercel --prod --yes \
-    >> "$LOG" 2>&1
+# Si la build falla, el post del día va a cuarentena (fuera del blog) y se reintenta sin él:
+# un post malo no puede congelar el blog. Si tampoco sale sin él, el post no era la causa: vuelve.
+# Antes se reintenta una vez con el post puesto (un fallo pasajero de vercel no debe condenar un post bueno).
+DEPLOY_RETRY_WAIT="${DEPLOY_RETRY_WAIT:-60}"
+QUARANTINE_DIR="${QUARANTINE_DIR:-${SCRIPTS_DIR}/blog-quarantine}"
+if ! vercel --prod --yes >> "$LOG" 2>&1 && { log "Deploy falló: reintentando con el post en ${DEPLOY_RETRY_WAIT}s..."; sleep "$DEPLOY_RETRY_WAIT"; ! vercel --prod --yes >> "$LOG" 2>&1; }; then
+    mkdir -p "$QUARANTINE_DIR"
+    mv "$POST_FILE" "${QUARANTINE_DIR}/report-${TODAY}.md"
+    log "Deploy falló: post en cuarentena (${QUARANTINE_DIR}/report-${TODAY}.md), reintentando sin él..."
+    if vercel --prod --yes >> "$LOG" 2>&1; then
+        tg "⚠️ <b>Honeypot Blog</b>: la build falló con el reporte ${TODAY}. Post en cuarentena en ${QUARANTINE_DIR}, blog publicado sin él."
+        log "Deploy completado sin el post del día."
+        exit 1
+    fi
+    mv "${QUARANTINE_DIR}/report-${TODAY}.md" "$POST_FILE"
+    tg "❌ <b>Honeypot Blog</b>: deploy fallido también sin el reporte ${TODAY}. Revisar ${LOG}."
+    log "ERROR: deploy fallido también sin el post; post restaurado."
+    exit 1
+fi
 
 log "Deploy completado."
 
@@ -365,10 +389,7 @@ log "Deploy completado."
 # ============================================================
 MSG=$(printf '🌐 <b>Honeypot Blog actualizado</b>\n📅 %s — Severidad: %s\n🔗 <a href="https://honey-ai.dev/reports/%s">Ver reporte →</a>' "$TODAY" "$SEVERITY" "$TODAY")
 
-curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" \
-    -d chat_id="${TELEGRAM_CHAT_ID}" \
-    -d text="$MSG" \
-    -d parse_mode="HTML" > /dev/null 2>&1
+tg "$MSG"
 
 # ============================================================
 # 9. AUTO-POST MASTODON — disabled, set MASTODON_TOKEN to enable

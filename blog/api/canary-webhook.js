@@ -63,8 +63,14 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: true, logged: true, reported: false });
   }
 
-  // Report attacker IP to all 4 platforms (fixed public text, see report-all.js)
-  await reportToAllPlatforms(srcIp, '15,19,21'); // Hacking, Bad Web Bot, Web App Attack
+  // Only a use of the decoy AWS keys is an attack by that IP. Other token types
+  // (a web bug opened by a link preview, a DNS token, a PDF opened by a scanner)
+  // fire for innocent IPs too: log and alert, never report.
+  const report = tokenType === 'aws_keys';
+  if (report) {
+    // Report attacker IP to all 4 platforms (fixed public text, see report-all.js)
+    await reportToAllPlatforms(srcIp, '15,19,21'); // Hacking, Bad Web Bot, Web App Attack
+  }
 
   // Alert Telegram. memo and awsKey come from the payload, so escape them:
   // alertTelegram sends parse_mode HTML.
@@ -74,7 +80,7 @@ export default async function handler(req, res) {
     extra: `🪤 <b>CANARYTOKEN TRIGGERED!</b>\n📋 Memo: ${esc(memo)}\n${extra}`,
   });
 
-  return res.status(200).json({ ok: true, logged: true, reported: true });
+  return res.status(200).json({ ok: true, logged: true, reported: report });
 }
 
 export const config = { api: { bodyParser: true } };

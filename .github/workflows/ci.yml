@@ -27,10 +27,27 @@ jobs:
         uses: pnpm/action-setup@v4
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        # --ignore-scripts: skip the preinstall hook, it fetches unpinned code
+        run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Lint
         run: pnpm run lint
+
+      - name: Generate config with every protocol enabled
+        # Tests and the startup check run against the full set, not the example's subset.
+        # snmp/mssql use their unprivileged container ports; passive detectors get empty log files.
+        run: |
+          touch "$RUNNER_TEMP/samba.log" "$RUNNER_TEMP/syslog"
+          node -e "
+            const y = require('js-yaml'), fs = require('fs');
+            const c = y.load(fs.readFileSync('config.example.yaml', 'utf8'));
+            for (const p of Object.values(c.protocols)) p.enabled = true;
+            c.protocols.snmp.port = 16100;
+            c.protocols.mssql.port = 14330;
+            c.protocols.samba.log_path = process.env.RUNNER_TEMP + '/samba.log';
+            c.protocols.portscan.log_path = process.env.RUNNER_TEMP + '/syslog';
+            fs.writeFileSync('config.yaml', y.dump(c));
+          "
 
       - name: Run test suite (mock LLM)
         # test-qa.js falls back to a mocked LLM when Ollama is unreachable
@@ -40,7 +57,6 @@ jobs:
 
       - name: Verify server starts
         run: |
-          cp config.example.yaml config.yaml
           timeout 5 node server.js 2>&1 | tee startup.log || true
           # Verify all protocols started
           grep -q "HTTP honeypot listening" startup.log
@@ -53,8 +69,14 @@ jobs:
           grep -q "GIT honeypot listening" startup.log
           grep -q "VNC honeypot" startup.log
           grep -q "RDP honeypot" startup.log
+          grep -q "MSSQL honeypot listening" startup.log
+          grep -q "SNMP UDP honeypot listening" startup.log
+          grep -q "HTTP Proxy honeypot listening" startup.log
+          grep -q "MCP decoy server listening" startup.log
+          grep -q "Samba log monitor active" startup.log
+          grep -q "Portscan log monitor active" startup.log
           grep -q "Management API" startup.log
-          echo "✅ All 11 protocols started successfully"
+          echo "✅ All protocols started successfully"
 
       - name: Verify setup wizard loads
         run: |

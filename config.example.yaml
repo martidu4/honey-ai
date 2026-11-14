@@ -145,6 +145,13 @@ backfire:
   # never touches the target. See core/shodan.js.
   enabled: false
 
+# ─── Malware downloader caps (optional) ───────────────────────────────────────
+# Defaults shown; all IPs together. Over a cap the URL is logged and not fetched.
+downloader:
+  max_global_per_day: 300          # downloads per day
+  max_bytes_per_day: 524288000     # 500 MB per day
+  max_dir_bytes: 1073741824        # 1 GB in logs/downloads
+
 notifications:
   telegram:
     enabled: false

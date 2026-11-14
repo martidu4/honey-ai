@@ -20,6 +20,13 @@ STATE_FILE="${HONEYAI_STATE_FILE:-$SCRIPT_DIR/../logs/.tarpited-ips.txt}"
 # Ensure state file exists
 touch "$STATE_FILE"
 
+# One run at a time: if the previous cron run is still reading a big events file,
+# skip this one instead of piling up processes and double-adding rules.
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$STATE_FILE.lock"
+    flock -n 9 || exit 0
+fi
+
 if [ ! -f "$EVENTS_FILE" ]; then
     exit 0
 fi

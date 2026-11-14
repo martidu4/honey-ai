@@ -9,7 +9,7 @@
         "start": "node server.js",
         "dev": "node --watch server.js",
         "setup": "node setup.js",
-        "test": "node test-qa.js",
+        "test": "node test-qa.js && node --test --test-force-exit tests/*.test.js",
         "lint": "eslint .",
         "lint:fix": "eslint . --fix",
         "format": "prettier --write .",

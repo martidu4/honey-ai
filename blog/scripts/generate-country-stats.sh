@@ -53,6 +53,8 @@ ip_days = defaultdict(set)
 # Published top-IP list: only direct, non-spoofable sources. Proxied events carry a visitor
 # IP forwarded by the blog, and SNMP/portscan sources can be forged, so they stay out of it.
 top_hits = Counter()
+# top_isps leaves out only snmp/portscan (forgeable source); proxied events still count there
+isp_rank_hits = Counter()
 top_protocols = defaultdict(set)
 top_days = defaultdict(set)
 
@@ -70,6 +72,8 @@ for e in events:
     ip_protocols[ip].add(proto)
     if day:
         ip_days[ip].add(day)
+    if proto not in ('snmp', 'portscan'):
+        isp_rank_hits[ip] += 1
     if proto not in ('snmp', 'portscan') and e.get('via_proxy') is not True:
         top_hits[ip] += 1
         top_protocols[ip].add(proto)
@@ -263,8 +267,8 @@ isp_hits = Counter()
 for ip in all_ips:
     geo = ip_geo.get(ip, {})
     isp = geo.get('isp', 'Unknown')
-    if isp:
-        isp_hits[isp] += ip_hits[ip]
+    if isp and isp_rank_hits[ip]:
+        isp_hits[isp] += isp_rank_hits[ip]
 top_isps = [{'isp': isp, 'hits': hits} for isp, hits in isp_hits.most_common(10)]
 
 # 8. Summary

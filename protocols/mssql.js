@@ -10,6 +10,7 @@ const config = require('../core/config');
 const loggerModule = require('../core/logger');
 const reporter = require('../core/reporter');
 const backfire = require('../core/backfire');
+const limits = require('../core/limits');
 
 let server = null;
 
@@ -51,6 +52,15 @@ function start(customPort) {
 
         socket.on('close', decrement);
         socket.on('error', decrement);
+
+        // One IP could hold all 1000 slots: cap simultaneous connections per IP
+        const release = limits.acquire(ip, 'mssql');
+        if (!release) {
+            socket.destroy();
+            return;
+        }
+        socket.on('close', release);
+        const budget = limits.eventBudget(ip, 'mssql', port);
 
         socket.setTimeout(30000); // 30 second timeout
         socket.on('timeout', () => socket.destroy());
@@ -105,11 +115,7 @@ function start(customPort) {
                             password = decryptTdsPassword(passBuf);
                         }
 
-                        // Redact password in console logs (full value kept in events.json for intel)
-                        const safePass = password ? password.substring(0, 2) + '***' : '<empty>';
-                        loggerModule.logger.warn(`MSSQL auth attempt user="${userName}" pass="${safePass}" host="${hostName}"`, { protocol: 'mssql', ip });
-
-                        loggerModule.logEvent({
+                        const event = {
                             protocol: 'mssql',
                             ip,
                             port,
@@ -117,15 +123,22 @@ function start(customPort) {
                             password,
                             hostname: hostName,
                             attack_type: 'mssql_login_attempt'
-                        });
+                        };
+                        const out = budget.take(event);
+                        if (out) loggerModule.logEvent(out);
+                        if (out === event) {
+                            // Redact password in console logs (full value kept in events.json for intel)
+                            const safePass = password ? password.substring(0, 2) + '***' : '<empty>';
+                            loggerModule.logger.warn(`MSSQL auth attempt user="${userName}" pass="${safePass}" host="${hostName}"`, { protocol: 'mssql', ip });
 
-                        reporter.report(ip, {
-                            protocol: 'mssql',
-                            port,
-                            comment: `MSSQL authentication attempt: user="${userName}" host="${hostName}"`
-                        }).catch(() => {});
+                            reporter.report(ip, {
+                                protocol: 'mssql',
+                                port,
+                                comment: `MSSQL authentication attempt: user="${userName}" host="${hostName}"`
+                            }).catch(() => {});
 
-                        backfire.scanAttackerBack(ip);
+                            backfire.scanAttackerBack(ip);
+                        }
 
                     } catch (err) {
                         loggerModule.logger.error(`Error parsing TDS Login7 packet: ${err.message}`, { protocol: 'mssql', ip });

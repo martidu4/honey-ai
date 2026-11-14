@@ -27,6 +27,43 @@ const TARPIT_PATTERNS = ['.env', '.git', 'wp-login', 'wp-includes', 'wp-content'
 // Helper: sleep ms
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
+// Cap on what is read back from the honeypot (compressed replies inflate inside
+// this function, so it is also the cap on inflated size).
+const MAX_BODY = 1024 * 1024;
+
+// Host the visitor used (Vercel sets Host). Only host-ish characters are kept.
+function publicHost(req) {
+  const h = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  return /^[A-Za-z0-9.\-]+(:\d+)?$/.test(h) ? h : 'honey-ai.dev';
+}
+
+// Galah's own error pages echo the Host they were reached by. Never let the
+// real GALAH_URL host (host:port first, then bare host) reach the visitor.
+function scrubber(host) {
+  let u;
+  try { u = new URL(GALAH_URL); } catch { return (t) => t; }
+  const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const names = [u.host, u.hostname].filter((x, i, a) => x && a.indexOf(x) === i);
+  const re = new RegExp(names.map(esc).join('|'), 'gi');
+  return (t) => String(t).replace(re, host);
+}
+
+// Read at most MAX_BODY bytes of the response, then drop the rest.
+async function readCapped(r) {
+  if (!r.body) return '';
+  const reader = r.body.getReader();
+  const chunks = [];
+  let size = 0;
+  while (size < MAX_BODY) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    size += value.length;
+  }
+  reader.cancel().catch(() => {});
+  return new TextDecoder().decode(Buffer.concat(chunks).subarray(0, MAX_BODY));
+}
+
 // Telegram alert for external, non-Vercel-crawler hits. Escaping and the
 // per-IP cooldown live in the shared helper.
 function alertDecoy(emoji, path, ip, ua, extra = '') {
@@ -37,6 +74,19 @@ function alertDecoy(emoji, path, ip, ua, extra = '') {
 // Blocked abusive IPs — instant 403, no tarpit, no alerts
 const BLOCKED_IPS = ['192.3.53.186', '45.88.138.44', '18.141.228.177'];
 
+// Static Apache-looking 500 (Galah down, or no proxy secret configured)
+function sendError500(res) {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Server', 'Apache/2.4.57 (Debian)');
+  return res.status(500).send(
+    '<!DOCTYPE html><html><head><title>500 Internal Server Error</title></head>' +
+    '<body><h1>Internal Server Error</h1>' +
+    '<p>The server encountered an internal error and was unable to complete your request.</p>' +
+    '<hr><address>Apache/2.4.57 (Debian) Server at honey-ai.dev Port 80</address>' +
+    '</body></html>'
+  );
+}
+
 export default async function handler(req, res) {
   const rawPath = req.url || '/';
 
@@ -45,6 +95,10 @@ export default async function handler(req, res) {
   if (isBlogPath) {
     return res.status(404).json({ error: 'Not found' });
   }
+
+  // Fail closed: without the shared secret the honeypot cannot tell this function from direct
+  // traffic and would report the Vercel egress IP. Contact nothing.
+  if (!process.env.HONEYAI_PROXY_SECRET) return sendError500(res);
 
   // Trusted source only — see _lib/client-ip.js. This IP feeds BLOCKED_IPS and
   // the AbuseIPDB report, so a spoofable one both bypasses the blocklist and
@@ -92,7 +146,8 @@ export default async function handler(req, res) {
     // Also ping Galah for blog event stats (path counts)
     fetch(`${GALAH_URL}${safePath}`, {
       method: 'GET',
-      headers: { 'User-Agent': ua, 'X-Forwarded-For': ip, 'X-Real-IP': ip, ...(process.env.HONEYAI_PROXY_SECRET ? { 'X-HoneyAI-Secret': process.env.HONEYAI_PROXY_SECRET } : {}) },
+      headers: { 'User-Agent': ua, 'X-Forwarded-For': ip, 'X-Real-IP': ip, 'X-HoneyAI-Host': publicHost(req), 'Accept-Encoding': 'identity', 'X-HoneyAI-Secret': process.env.HONEYAI_PROXY_SECRET },
+      redirect: 'manual',
       signal: AbortSignal.timeout(5000),
     }).catch(() => {});
     return;
@@ -100,6 +155,8 @@ export default async function handler(req, res) {
 
   // ── Normal path: forward to Galah LLM ──
   const galahTarget = `${GALAH_URL}${safePath}`;
+  const host = publicHost(req);
+  const scrub = scrubber(host);
 
   try {
     // Reenviar la petición a Galah en el Pi 5
@@ -108,17 +165,21 @@ export default async function handler(req, res) {
       headers: {
         'User-Agent': ua,
         'X-Forwarded-For': ip,          // Galah loggea esta IP real del scanner
-        'X-Real-IP': ip, ...(process.env.HONEYAI_PROXY_SECRET ? { 'X-HoneyAI-Secret': process.env.HONEYAI_PROXY_SECRET } : {}),
+        'X-Real-IP': ip,
+        'X-HoneyAI-Secret': process.env.HONEYAI_PROXY_SECRET,
+        'X-HoneyAI-Host': host,         // public host for the honeypot's error pages (Caddy leaves it alone)
+        'Accept-Encoding': 'identity',  // no compressed reply to inflate here
         'Accept': req.headers['accept'] || 'text/html',
       },
       // Pasar body si es POST
       ...(req.method !== 'GET' && req.method !== 'HEAD'
         ? { body: JSON.stringify(req.body) }
         : {}),
+      redirect: 'manual', // return 3xx as is: the secret never travels to a redirect target
       signal: AbortSignal.timeout(15000), // 15s max (Galah necesita LLM time)
     });
 
-    const body = await galahRes.text();
+    const rawBody = await readCapped(galahRes);
 
     // Alerta Telegram solo para IPs externas (sin spam de bots privados)
     if (!isPrivate) {
@@ -131,7 +192,12 @@ export default async function handler(req, res) {
     }
 
     // Devolver la respuesta de Galah tal cual al scanner
-    const contentType = galahRes.headers.get('content-type') || 'text/html; charset=utf-8';
+    const contentType = scrub(galahRes.headers.get('content-type') || 'text/html; charset=utf-8');
+    const body = /^(text\/|application\/(json|xml|javascript|xhtml))|\+(json|xml)/i.test(contentType) ? scrub(rawBody) : rawBody;
+    for (const name of ['location', 'content-location', 'refresh']) {
+      const v = galahRes.headers.get(name);
+      if (v) res.setHeader(name, scrub(v));
+    }
     res.setHeader('Content-Type', contentType);
     res.setHeader('Server', 'Apache/2.4.57 (Debian)'); // Camuflar Caddy/Galah
     res.setHeader('X-Powered-By', 'PHP/8.1.2');
@@ -143,14 +209,6 @@ export default async function handler(req, res) {
     console.error('Galah proxy error:', isTimeout ? 'timeout' : err.message);
 
     // Fallback: respuesta 500 de servidor Apache (creíble para scanners)
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.setHeader('Server', 'Apache/2.4.57 (Debian)');
-    return res.status(500).send(
-      '<!DOCTYPE html><html><head><title>500 Internal Server Error</title></head>' +
-      '<body><h1>Internal Server Error</h1>' +
-      '<p>The server encountered an internal error and was unable to complete your request.</p>' +
-      '<hr><address>Apache/2.4.57 (Debian) Server at honey-ai.dev Port 80</address>' +
-      '</body></html>'
-    );
+    return sendError500(res);
   }
 }

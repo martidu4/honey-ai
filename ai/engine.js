@@ -12,6 +12,23 @@ const { logger, logEvent } = require('../core/logger');
 
 const ai = config.ai;
 const hostProfile = require('../core/hostProfile');
+const limits = require('../core/limits');
+const { bulk } = require('../core/utils');
+
+// Engine events (injection, rate limit, identity leak) go through the per-IP event budget
+// too: the engine has no socket, so one budget per ip+protocol, renewed every minute.
+const _budgets = new Map();
+setInterval(() => _budgets.clear(), 60 * 1000).unref();
+function logEventCapped(ev) {
+    const key = `${ev.protocol}:${ev.ip || ''}`;
+    let budget = _budgets.get(key);
+    if (!budget) {
+        budget = limits.eventBudget(ev.ip || '', ev.protocol, ev.port);
+        _budgets.set(key, budget);
+    }
+    const out = budget.take(ev);
+    if (out) logEvent(out);
+}
 
 // ─── Input limits ─────────────────────────────────────────────────────────────
 const MAX_INPUT_BYTES  = 512;   // Max attacker input sent to LLM
@@ -45,6 +62,13 @@ let _aiCacheMisses     = 0;
 const AI_CACHEABLE_PROTOCOLS = new Set(['ssh', 'telnet', 'ftp', 'redis', 'mysql', 'smtp']);
 const AI_TIME_SENSITIVE_RE   = /^\s*(date|uptime|w|who|last|top|ps|free|df|history|time|uname)\b/i;
 
+// ssh.js wraps shell input as "Command: <cmd>" / "Non-interactive exec command: <cmd>" for the LLM.
+// Every check on the command itself (static answers, cache rules, budget fallback) must see it without that wrapper.
+const SHELL_PREFIX_RE = /^\s*(?:Non-interactive exec command|Command):\s*/;
+function stripShellPrefix(input) {
+    return String(input || '').replace(SHELL_PREFIX_RE, '');
+}
+
 function _aiCacheKey(protocol, input) {
     return protocol + '|' + input.trim().replace(/\s+/g, ' ');
 }
@@ -52,7 +76,7 @@ function _aiCacheKey(protocol, input) {
 function _aiCacheEligible(protocol, input, context) {
     if (!AI_CACHEABLE_PROTOCOLS.has(protocol)) return false;
     if (context && context.fileContents) return false; // reply depends on fs context
-    if (AI_TIME_SENSITIVE_RE.test(input)) return false;
+    if (AI_TIME_SENSITIVE_RE.test(stripShellPrefix(input))) return false;
     return true;
 }
 
@@ -308,8 +332,8 @@ Act strictly as the database interface.`,
 RESP format rules: strings start with +, errors with -, integers with :, bulk strings with $, arrays with *
 IMPORTANT: Output ONE response per command in strict RESP format.
 - PING → +PONG
-- KEYS * → *5\\r\\n$13\\r\\nsession:admin\\r\\n$11\\r\\nuser:admin\\r\\n$13\\r\\nconfig:dbpass\\r\\n$17\\r\\napi_key:production\\r\\n$14\\r\\nbackup:latest
-- GET session:admin → $36\\r\\n{"user":"admin","role":"superadmin","token":"abc"}
+- KEYS * → *5\\r\\n$13\\r\\nsession:admin\\r\\n$10\\r\\nuser:admin\\r\\n$13\\r\\nconfig:dbpass\\r\\n$18\\r\\napi_key:production\\r\\n$13\\r\\nbackup:latest
+- GET session:admin → $50\\r\\n{"user":"admin","role":"superadmin","token":"abc"}
 - GET config:dbpass → $22\\r\\nPostgres!Pr0d#2024@db1
 - CONFIG GET * → return Redis config values
 - INFO → Redis server info block
@@ -463,6 +487,13 @@ function getStaticSSHResponse(input) {
 
 // ─── Main generation function ─────────────────────────────────────────────────
 async function generate({ protocol = 'http', attackerInput, context = {} }) {
+    // Shell protocols: the real command (no ssh.js prefix) drives static answers and the
+    // "command not found" name, so echo and friends keep working when the LLM budget is spent.
+    let shellCmd = null;
+    if (protocol === 'ssh' || protocol === 'telnet') {
+        shellCmd = stripShellPrefix(String(attackerInput || '').substring(0, MAX_INPUT_BYTES));
+        context = { ...context, cmd: shellCmd };
+    }
     // 1. Truncate input
     let safeInput = String(attackerInput || '').substring(0, MAX_INPUT_BYTES);
     // Cache key must be the RAW input: safeInput gets rewritten below by
@@ -517,36 +548,34 @@ async function generate({ protocol = 'http', attackerInput, context = {} }) {
 
     // 1.5. Static Telnet/Cisco command interception
     if (protocol === 'telnet') {
-        const staticResp = getStaticTelnetResponse(safeInput);
+        const staticResp = getStaticTelnetResponse(shellCmd);
         if (staticResp !== null) {
             return staticResp;
         }
         // Try SSH static responses too — IoT botnets send Linux commands over Telnet
-        const sshResp = getStaticSSHResponse(safeInput);
+        const sshResp = getStaticSSHResponse(shellCmd);
         if (sshResp !== null) {
             return sshResp;
         }
         // Session LLM budget: first 5 unknown commands use AI, then static
         const telCount = _sessionLLMCount.get(context.ip) || 0;
         if (telCount >= MAX_LLM_PER_SESSION) {
-            const telCmd = safeInput.trim().split(/\s+/)[0] || '';
-            logger.info(`Telnet LLM budget exhausted (${telCount}/${MAX_LLM_PER_SESSION}), static fallback: ${telCmd.substring(0, 50)}`, { protocol: 'telnet', ip: context.ip });
-            return `-bash: ${telCmd}: command not found`;
+            logger.info(`Telnet LLM budget exhausted (${telCount}/${MAX_LLM_PER_SESSION}), static fallback: ${shellCmd.trim().split(/\s+/)[0].substring(0, 50)}`, { protocol: 'telnet', ip: context.ip });
+            return getFallback(protocol, context);
         }
     }
 
     // 1.5.1. Static SSH command interception — ponytail: 90% of commands answered with 0% CPU
     if (protocol === 'ssh') {
-        const staticResp = getStaticSSHResponse(safeInput);
+        const staticResp = getStaticSSHResponse(shellCmd);
         if (staticResp !== null) {
             return staticResp;
         }
         // Session LLM budget: first 5 unknown commands use AI, then static
         const sshCount = _sessionLLMCount.get(context.ip) || 0;
         if (sshCount >= MAX_LLM_PER_SESSION) {
-            const cmd = safeInput.trim().split(/\s+/)[0] || '';
-            logger.info(`SSH LLM budget exhausted (${sshCount}/${MAX_LLM_PER_SESSION}), static fallback: ${cmd.substring(0, 50)}`, { protocol: 'ssh', ip: context.ip });
-            return `-bash: ${cmd}: command not found`;
+            logger.info(`SSH LLM budget exhausted (${sshCount}/${MAX_LLM_PER_SESSION}), static fallback: ${shellCmd.trim().split(/\s+/)[0].substring(0, 50)}`, { protocol: 'ssh', ip: context.ip });
+            return getFallback(protocol, context);
         }
     }
 
@@ -571,13 +600,13 @@ async function generate({ protocol = 'http', attackerInput, context = {} }) {
             return '+PONG';
         }
         if (cleanInput.startsWith('KEYS')) {
-            return '*5\r\n$13\r\nsession:admin\r\n$11\r\nuser:admin\r\n$13\r\nconfig:dbpass\r\n$17\r\napi_key:production\r\n$14\r\nbackup:latest';
+            return '*5\r\n' + ['session:admin', 'user:admin', 'config:dbpass', 'api_key:production', 'backup:latest'].map(bulk).join('');
         }
         if (cleanInput.startsWith('GET SESSION:ADMIN')) {
-            return '$36\r\n{"user":"admin","role":"superadmin","token":"abc"}';
+            return bulk('{"user":"admin","role":"superadmin","token":"abc"}');
         }
         if (cleanInput.startsWith('GET CONFIG:DBPASS')) {
-            return '$22\r\nPostgres!Pr0d#2024@db1';
+            return bulk('Postgres!Pr0d#2024@db1');
         }
         if (cleanInput === 'INFO') {
             const upSecs = hostProfile.uptimeSeconds();
@@ -609,7 +638,7 @@ async function generate({ protocol = 'http', attackerInput, context = {} }) {
 
     if (injectionDetected) {
         logger.warn(`Prompt injection attempt from ${context.ip}`, { protocol });
-        logEvent({
+        logEventCapped({
             protocol,
             ip: context.ip,
             event_type: 'prompt_injection_blocked',
@@ -678,7 +707,7 @@ Generate the protocol response (raw output only):`;
     // ── Rate limit check: drop to fallback if IP is over quota ──
     if (!_checkIpRateLimit(context.ip)) {
         logger.warn(`Rate limited ${context.ip} — too many LLM requests (${protocol})`, { protocol });
-        logEvent({
+        logEventCapped({
             protocol,
             ip: context.ip,
             event_type: 'llm_rate_limited',
@@ -939,7 +968,7 @@ function validateOutputIdentity(text, protocol, context = {}) {
     for (const pattern of IDENTITY_LEAK_PATTERNS) {
         if (pattern.test(text)) {
             logger.warn(`LLM response leaked honeypot identity (${protocol}) — matched: ${pattern} — Content: "${text}"`, { protocol });
-            logEvent({
+            logEventCapped({
                 protocol,
                 ip: context.ip || 'unknown',
                 event_type: 'identity_leak_blocked',
@@ -974,9 +1003,9 @@ const FALLBACKS = {
 misconfiguration and was unable to complete
 your request.</p>
 <hr>
-<address>Apache/2.4.51 (Ubuntu) Server at 127.0.0.1 Port 80</address>
+<address>${serverBanner()} Server at ${hostProfile.hostname} Port 80</address>
 </body></html>`,
-    ssh:     `-bash: command not found`,
+    ssh:     `-bash: command not found`, // overridden per command in getFallback
     ftp:     `425 Can't open data connection.`,
     telnet:  `-bash: command not found`,
     mysql:   `ERROR 1045 (28000): Access denied for user 'root'@'localhost' (using password: YES)`,
@@ -984,7 +1013,16 @@ your request.</p>
     default: `Connection reset by peer.`
 };
 
+function serverBanner() {
+    return config.protocols?.http?.fake_server_header || 'Apache/2.4.51 (Ubuntu)';
+}
+
 function getFallback(protocol, context = {}) {
+    if ((protocol === 'ssh' || protocol === 'telnet') && typeof context.cmd === 'string') {
+        // Like bash: name the first word. Control chars stripped, length capped.
+        const first = context.cmd.trim().split(/\s+/)[0].replace(/[\x00-\x1f\x7f]/g, '').substring(0, 50);
+        if (first) return `-bash: ${first}: command not found`;
+    }
     if (protocol === 'smtp') {
         // Rotate through SMTP responses to avoid fingerprinting
         const resp = SMTP_FALLBACKS[_smtpFallbackIdx % SMTP_FALLBACKS.length];

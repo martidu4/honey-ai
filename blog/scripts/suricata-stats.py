@@ -3,7 +3,7 @@
 suricata-stats.py — Parse Suricata eve.json for daily stats
 Outputs: alerts|unique_ips|top_sigs|top_categories (pipe-delimited)
 """
-import json, os, re, sys
+import ipaddress, json, os, re, sys
 from collections import Counter
 from datetime import datetime, timedelta
 
@@ -19,6 +19,13 @@ if not target_date:
     dates_to_search = [yesterday_dt.strftime("%Y-%m-%d"), today_dt.strftime("%Y-%m-%d")]
 else:
     dates_to_search = [target_date]
+
+# Only attacks on the honeypot: inbound from a public address to a port the honeypot listens on
+# (docker-compose, Caddy proxy, samba, tarpit). Without it the blog published the LAN's own
+# traffic (dynamic DNS, Tailscale STUN, BitTorrent, Tor). A public source alone is not enough.
+# Alerts on the reply (source = honeypot port, destination public) count for the destination.
+HONEYPOT_PORTS = {int(p) for p in os.environ.get(
+    "HONEYPOT_PORTS", "21 22 23 25 80 139 161 445 1433 2222 2224 3306 3389 5900 6379 8000 8081 8085 9418").split()}
 
 alerts = []
 src_ips = set()
@@ -61,7 +68,20 @@ for line in raw_lines:
         alert = entry.get("alert", {})
         sig = alert.get("signature", "unknown")
         cat = alert.get("category", "unknown")
+        # The attacker is the public end: the source of inbound traffic to a honeypot port, or the
+        # destination of a reply sent from one (Suricata often alerts on the response, e.g. a shell answer)
+        def public(ip):
+            try:
+                return ipaddress.ip_address(ip).is_global
+            except ValueError:
+                return False
         src = entry.get("src_ip", "unknown")
+        if entry.get("dest_port") in HONEYPOT_PORTS and public(src):
+            pass
+        elif entry.get("src_port") in HONEYPOT_PORTS and public(entry.get("dest_ip", "")):
+            src = entry["dest_ip"]
+        else:
+            continue
 
         alerts.append(entry)
         src_ips.add(src)

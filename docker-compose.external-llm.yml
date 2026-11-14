@@ -15,9 +15,10 @@ services:
     profiles: ["disabled"]
 
   honeyai:
-    networks:
+    # !override replaces the networks map instead of merging it, so ai_backend
+    # (the bundled-Ollama network) is really removed. Needs Docker Compose >= 2.24.
+    networks: !override
       public_honeypot:
         ipv4_address: 172.30.50.10
-    # Remove ai_backend dependency — use host network to reach external Ollama
     extra_hosts:
       - "host.docker.internal:host-gateway"

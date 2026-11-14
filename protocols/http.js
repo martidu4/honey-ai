@@ -7,6 +7,7 @@
 
 const fs       = require('fs');
 const crypto   = require('crypto');
+const net      = require('net');
 const nodePath = require('path');
 const express  = require('express');
 const config   = require('../core/config');
@@ -17,18 +18,60 @@ const downloader = require('../core/downloader');
 const { sleep } = require('../core/jitter');
 const backfire = require('../core/backfire');
 const traps = require('../core/traps');
+const limits = require('../core/limits');
 const { normalizeIP } = require('../core/utils');
 
 // Trusted-proxy check: the Vercel functions forward visitor traffic (including
 // browser-forced GETs from third-party pages), so a proxied request must never
 // trigger reporting or backfire against the forwarded IP.
 const sha256 = (v) => crypto.createHash('sha256').update(String(v)).digest();
-function isTrustedProxy(req) {
-    const secret = process.env.HONEYAI_PROXY_SECRET;
-    const got = req.headers['x-honeyai-secret'];
+function secretMatches(got, secret) {
     if (!secret || typeof got !== 'string') return false;
     return crypto.timingSafeEqual(sha256(got), sha256(secret));
 }
+function isTrustedProxy(req) {
+    return secretMatches(req.headers['x-honeyai-secret'], process.env.HONEYAI_PROXY_SECRET);
+}
+// Caddy (the edge in front of :80/:8085) tags what it forwards with its own secret. That is
+// direct internet traffic, not the Vercel proxy: it is reported like any other attacker.
+function isEdgeProxy(req) {
+    return secretMatches(req.headers['x-honeyai-edge'], process.env.HONEYAI_EDGE_SECRET);
+}
+const cleanIP = (v) => {
+    const ip = String(v || '').trim().replace(/^::ffff:/, '');
+    return net.isIP(ip) ? ip : '';
+};
+
+// MED-03: never trust forwarding headers on a honeypot (attackers spoof them to poison
+// AbuseIPDB/OTX reports with innocent IPs), except from a sender holding a secret:
+// - Vercel secret (wins): via_proxy. Visitor IP: first XFF hop (what Vercel sends, and what an
+//   old Caddy that still sends this secret rewrites), or X-Real-IP if the request also crossed
+//   Caddy (edge secret too): there Caddy replaced XFF with the Vercel egress IP.
+// - Edge secret only: direct traffic. Real IP is the hop Caddy appends (last XFF hop).
+// - Neither: socket IP.
+function getClient(req) {
+    const socketIp = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+    const hops = String(req.headers['x-forwarded-for'] || '').split(',');
+    const realIp = cleanIP(req.headers['x-real-ip']);
+    const edge = isEdgeProxy(req);
+    if (isTrustedProxy(req)) {
+        const ip = edge ? realIp || cleanIP(hops[0]) : cleanIP(hops[0]) || realIp;
+        return { ip: ip || socketIp, viaProxy: true, edge };
+    }
+    if (edge) return { ip: cleanIP(hops[hops.length - 1]) || socketIp, viaProxy: false, edge };
+    return { ip: socketIp, viaProxy: false, edge };
+}
+
+// Host shown in the Apache 403/404 footers. Through the Vercel proxy, Host is the GALAH_URL
+// target (it may name the home host): never echo it. Use the X-HoneyAI-Host the Vercel function
+// sends (a header of our own: Caddy rewrites X-Forwarded-Host) if it is a plain host name, else localhost.
+const HOST_RE = /^[a-z0-9.-]{1,253}(:\d{1,5})?$/i;
+function footerHost(req, client) {
+    if (!client.viaProxy) return req.headers.host;
+    const h = req.headers['x-honeyai-host'];
+    return typeof h === 'string' && HOST_RE.test(h) ? h : 'localhost';
+}
+
 // ── Static HTTP Cache (from Galah) — serve known paths without Ollama ────
 const HTTP_CACHE_FILE = nodePath.join(__dirname, "../data/http-cache.json");
 let _httpStaticCache = null;
@@ -92,6 +135,8 @@ function start(customPort) {
     const cfg = config.protocols.http;
     if (!cfg?.enabled && !customPort) return;
     const port = customPort || cfg.port;
+    // One Server value everywhere: in production Caddy forces this same header on every reply
+    const serverHeader = cfg?.fake_server_header || 'Apache/2.4.51 (Ubuntu)';
 
     const app = express();
     // Strict body size — no multi-MB payloads to the LLM
@@ -129,7 +174,7 @@ function start(customPort) {
 
     // Set convincing fake server headers
     app.use((req, res, next) => {
-        res.setHeader('Server', cfg.fake_server_header || 'Apache/2.4.51 (Ubuntu)');
+        res.setHeader('Server', serverHeader);
         res.setHeader('X-Powered-By', 'PHP/8.1.2');
         
         // Remove standard security headers Express or other things might set
@@ -162,14 +207,7 @@ function start(customPort) {
 
     // ── Web Fingerprint Endpoint (instant response, bypasses LLM) ────────
     app.post('/api/fingerprint', (req, res) => {
-        let ip = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
-        const viaProxy = isTrustedProxy(req);
-        if (viaProxy) {
-            const xff = req.headers['x-forwarded-for'];
-            if (typeof xff === 'string' && xff) {
-                ip = xff.split(',')[0].trim().replace(/^::ffff:/, '');
-            }
-        }
+        const { ip, viaProxy } = getClient(req);
 
         const limitStatus = getRateLimitStatus(normalizeIP(ip));
         if (limitStatus > 0) {
@@ -188,7 +226,7 @@ function start(customPort) {
         const localIps = rawLocalIps.map(lip => sanitizeForLog(lip)).join(',');
         logger.warn(`Web fingerprint captured from ${ip}: screen=${screen}, timezone=${timezone}, cores=${cores}, gpu=${gpu}, local_ips=${localIps}`, { protocol: 'http', ip });
         
-        logEvent({
+        const fpEvent = {
             protocol: 'http',
             ip,
             method: 'POST',
@@ -198,31 +236,33 @@ function start(customPort) {
             response_bytes: 0,
             metadata: data,
             ...(viaProxy ? { via_proxy: true } : {})
-        });
+        };
+        const fpOut = limits.eventBudget(normalizeIP(ip), 'http', cfg.port).take(fpEvent);
+        if (fpOut) logEvent(fpOut);
 
         // Trigger backfire port scan
 
-        if (!viaProxy) backfire.scanAttackerBack(ip);
+        if (!viaProxy && fpOut === fpEvent) backfire.scanAttackerBack(ip);
 
         res.status(200).json({ status: 'ok' });
     });
 
     // ── Catch ALL requests ─────────────────────────────────────────────────
     app.use(async (req, res) => {
-        // MED-03: Use ONLY socket IP — never trust x-forwarded-for on a honeypot
-        // (attackers can spoof it to poison AbuseIPDB/OTX reports with innocent IPs)
-        // EXCEPT when the request comes from our trusted proxy with a matching secret token
-        let ip = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
-        const viaProxy = isTrustedProxy(req);
-        if (viaProxy) {
-            const xff = req.headers['x-forwarded-for'];
-            if (typeof xff === 'string' && xff) {
-                ip = xff.split(',')[0].trim().replace(/^::ffff:/, '');
-            }
-        }
+        // MED-03: client IP only from the socket or from a sender holding a secret (getClient)
+        const client = getClient(req);
+        const { ip, viaProxy } = client;
         const method = req.method;
         // Proxied traffic is only logged (via_proxy); reporting is decided by the Vercel side
-        const report = (...a) => viaProxy ? Promise.resolve() : reporter.report(...a);
+        // Events go through the per-IP budget; an event it replaced or dropped is not reported
+        const budget = limits.eventBudget(normalizeIP(ip), 'http', cfg.port);
+        let overBudget = false;
+        const logEv = (event) => {
+            const out = budget.take(event);
+            overBudget = out !== event;
+            if (out) logEvent(out);
+        };
+        const report = (...a) => (viaProxy || overBudget) ? Promise.resolve() : reporter.report(...a);
         const path   = req.url.substring(0, 256);   // Cap path length
         const cleanPath = path.split('?')[0].toLowerCase();
         let normPath = cleanPath.replace(/\/+/g, '/');
@@ -254,7 +294,7 @@ function start(customPort) {
         if (isLoopTrigger) {
             logger.warn(`Triggered HTTP Redirect Loop starting point: ${sanitizeForLog(path)}`, { protocol: 'http', ip });
 
-            logEvent({
+            logEv({
                 protocol: 'http',
                 ip,
                 method,
@@ -271,6 +311,8 @@ function start(customPort) {
                 categories: '21,14'
             }).catch(() => {});
 
+            // Through the Vercel proxy the 10-hop loop only ties up the function (~10 s): log, then 404
+            if (viaProxy) return res.status(404).send('Not Found');
             res.writeHead(302, {
                 'Location': '/archive/loop/1',
                 'Cache-Control': 'no-cache, no-store, must-revalidate'
@@ -288,13 +330,15 @@ function start(customPort) {
                 return traps.streamGzipBomb(res, 'critical-db-backup.sql.gz');
             }
             
+            // Through the Vercel proxy the loop only ties up the function (~10 s): 404
+            if (viaProxy) return res.status(404).send('Not Found');
             return traps.generateHttpRedirectLoop(req, res);
         }
 
         // ── Hardcoded sensitive files interceptor (MED-01) ──────────────────
         if (normPath.includes('.env') || normPath.includes('wp-config.php') || normPath.includes('.git/config')) {
             logger.info(`HTTP request for sensitive path ${sanitizeForLog(path)} -> Serving static decoy`, { protocol: 'http', ip });
-            logEvent({
+            logEv({
                 protocol: 'http',
                 ip,
                 method,
@@ -326,7 +370,7 @@ function start(customPort) {
 
             logger.warn(`Triggered Web Maze: ${sanitizeForLog(path)}`, { protocol: 'http', ip });
 
-            logEvent({
+            logEv({
                 protocol: 'http',
                 ip,
                 method,
@@ -358,7 +402,7 @@ function start(customPort) {
             const filePath = nodePath.join(__dirname, `../honeyfs/etc/${fileName}`);
             if (fs.existsSync(filePath)) {
                 logger.info(`HTTP LFI request for /etc/${fileName} -> Serving canary file`, { protocol: 'http', ip });
-                logEvent({
+                logEv({
                     protocol: 'http',
                     ip,
                     method,
@@ -386,7 +430,7 @@ function start(customPort) {
             const filename = path.split('/').pop() || 'backup.sql.gz';
             logger.warn(`Triggered GZIP bomb: ${sanitizeForLog(path)}`, { protocol: 'http', ip });
 
-            logEvent({
+            logEv({
                 protocol: 'http',
                 ip,
                 method,
@@ -425,7 +469,7 @@ function start(customPort) {
         const cachedResponse = staticCache[path] || staticCache[normPath];
         if (cachedResponse) {
             logger.info("HTTP cache hit: " + path, { protocol: "http", ip });
-            logEvent({ protocol: "http", ip, method, path, user_agent: ua, attack_type: attackType, response_bytes: cachedResponse.length, cache_hit: true });
+            logEv({ protocol: "http", ip, method, path, user_agent: ua, attack_type: attackType, response_bytes: cachedResponse.length, cache_hit: true });
             report(ip, { protocol: "http", port: cfg.port, comment: "HTTP " + method + " " + path + " (" + attackType + ", cached). UA: " + ua.substring(0, 100), categories: "21,14" }).catch(function(){});
             res.setHeader("Content-Type", "text/html; charset=UTF-8");
             return res.status(200).send(cachedResponse);
@@ -434,11 +478,9 @@ function start(customPort) {
         // ── WordPress catch-all — skip Ollama for any wp-* path ─────────
         if (normPath.startsWith('/wp-') || normPath.startsWith('/wp/') || normPath.includes('/wp-content/') || normPath.includes('/wp-includes/') || normPath.includes('/wp-json/')) {
             logger.info("WP static fallback: " + path, { protocol: "http", ip });
-            logEvent({ protocol: "http", ip, method, path, user_agent: ua, attack_type: attackType, response_bytes: 0, cache_hit: true });
+            logEv({ protocol: "http", ip, method, path, user_agent: ua, attack_type: attackType, response_bytes: 0, cache_hit: true });
             report(ip, { protocol: "http", port: cfg.port, comment: "HTTP " + method + " " + path + " (wordpress, static). UA: " + ua.substring(0, 100), categories: "21,14" }).catch(function(){});
             res.setHeader("Content-Type", "text/html; charset=UTF-8");
-            res.setHeader("Server", "Apache/2.4.57 (Debian)");
-            res.setHeader("X-Powered-By", "PHP/8.1.27");
             return res.status(404).send('<!DOCTYPE html>\n<html><head><title>Page not found &#8211; Site</title></head><body><div class="wp-die-message"><h1>Not Found</h1><p>The requested URL was not found on this server.</p></div></body></html>');
         }
 
@@ -491,24 +533,25 @@ function start(customPort) {
         if (matchedScanner) {
             const scannerType = matchedScanner[0];
             logger.info(`Scanner static (${scannerType}): ${sanitizeForLog(path)}`, { protocol: 'http', ip });
-            logEvent({ protocol: 'http', ip, method, path, user_agent: ua, attack_type: attackType, response_bytes: 0, cache_hit: true });
+            logEv({ protocol: 'http', ip, method, path, user_agent: ua, attack_type: attackType, response_bytes: 0, cache_hit: true });
             report(ip, { protocol: 'http', port: cfg.port, comment: `HTTP ${method} ${path} (${scannerType}, static). UA: ${ua.substring(0, 100)}`, categories: '21,14' }).catch(() => {});
-
-            res.setHeader('Server', 'Apache/2.4.57 (Debian)');
-            res.setHeader('X-Powered-By', 'PHP/8.1.27');
 
             // Return realistic response based on scanner type
             if (scannerType === 'phpinfo') {
+                // Headers match this page's body; every other reply keeps the global Server/X-Powered-By
+                res.setHeader('Server', 'Apache/2.4.57 (Debian)');
+                res.setHeader('X-Powered-By', 'PHP/8.1.27');
                 res.setHeader('Content-Type', 'text/html; charset=UTF-8');
                 return res.status(200).send('<!DOCTYPE html><html><head><title>phpinfo()</title><meta name="ROBOTS" content="NOINDEX,NOFOLLOW,NOARCHIVE" /></head><body><div class="center"><table><tr class="h"><td><a href="http://www.php.net/"><img border="0" src="/phpinfo.php?=PHPE9568F36-D428-11d2-A769-00AA001ACF42" alt="PHP Logo" /></a><h1 class="p">PHP Version 8.1.27</h1></td></tr></table><table><tr><td class="e">System</td><td class="v">Linux debian 6.1.0-18-amd64 #1 SMP x86_64</td></tr><tr><td class="e">Build Date</td><td class="v">Dec 19 2023 17:14:12</td></tr><tr><td class="e">Server API</td><td class="v">Apache 2.0 Handler</td></tr><tr><td class="e">Document Root</td><td class="v">/var/www/html</td></tr><tr><td class="e">DOCUMENT_ROOT</td><td class="v">/var/www/html</td></tr><tr><td class="e">SERVER_SOFTWARE</td><td class="v">Apache/2.4.57 (Debian)</td></tr><tr><td class="e">REMOTE_ADDR</td><td class="v">' + escapeHtml(ip) + '</td></tr></table></div></body></html>');
             }
+            const address = escapeHtml(serverHeader) + ' Server at ' + escapeHtml(footerHost(req, client)) + ' Port 80';
             if (scannerType === 'debug_panel' || scannerType === 'symfony' || scannerType === 'server_info') {
                 res.setHeader('Content-Type', 'text/html; charset=UTF-8');
-                return res.status(403).send('<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">\n<html><head><title>403 Forbidden</title></head><body><h1>Forbidden</h1><p>You don\'t have permission to access this resource.</p><hr><address>Apache/2.4.57 (Debian) Server at ' + escapeHtml(req.headers.host) + ' Port 80</address></body></html>');
+                return res.status(403).send('<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">\n<html><head><title>403 Forbidden</title></head><body><h1>Forbidden</h1><p>You don\'t have permission to access this resource.</p><hr><address>' + address + '</address></body></html>');
             }
             // Default: 404 Not Found (Apache style)
             res.setHeader('Content-Type', 'text/html; charset=iso-8859-1');
-            return res.status(404).send('<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">\n<html><head><title>404 Not Found</title></head><body><h1>Not Found</h1><p>The requested URL was not found on this server.</p><hr><address>Apache/2.4.57 (Debian) Server at ' + escapeHtml(req.headers.host) + ' Port 80</address></body></html>');
+            return res.status(404).send('<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">\n<html><head><title>404 Not Found</title></head><body><h1>Not Found</h1><p>The requested URL was not found on this server.</p><hr><address>' + address + '</address></body></html>');
         }
 
         // ── Generate AI response (fallback for unknown paths) ───────────
@@ -521,7 +564,7 @@ function start(customPort) {
         const isPromptInjection = ai.detectPromptInjection && ai.detectPromptInjection(combinedInput);
 
         // ── Log the event ──────────────────────────────────────────────────
-        logEvent({
+        logEv({
             protocol: 'http',
             ip,
             method,

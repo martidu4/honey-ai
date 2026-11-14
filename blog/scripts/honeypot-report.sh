@@ -15,8 +15,10 @@ from datetime import datetime, timedelta, timezone
 from collections import Counter
 
 cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
-protocols, ips, passwords, paths, attack_types = Counter(), Counter(), Counter(), Counter(), Counter()
-commands_list = []
+# rank_ips: the top list leaves out snmp/portscan, whose source IP can be forged, and
+# cross_protocol (a browser sent to the wrong port) and event_flood (the core's flood summary)
+NO_RANK = ("cross_protocol", "event_flood")
+protocols, ips, rank_ips, attack_types = Counter(), Counter(), Counter(), Counter()
 total = 0
 
 with open(os.environ["EVENTS_FILE"], "r") as f:
@@ -31,22 +33,18 @@ with open(os.environ["EVENTS_FILE"], "r") as f:
             total += 1
             protocols[e.get("protocol","?")] += 1
             ips[ip] += 1
-            if e.get("password"): passwords[e["password"]] += 1
-            if e.get("command"): commands_list.append(e["command"])
-            if e.get("path"): paths[e["path"]] += 1
+            if e.get("protocol") not in ("snmp", "portscan") and e.get("attack_type") not in NO_RANK: rank_ips[ip] += 1
             if e.get("attack_type"): attack_types[e["attack_type"]] += 1
         except: continue
 
 s = "; "
-# Values are attacker-controlled: shell-quote for eval, HTML-escape for Telegram parse_mode=HTML
+# Shell-quote for eval, HTML-escape for Telegram parse_mode=HTML. No attacker-written text
+# (passwords, commands, paths) goes to Telegram: only counts, protocols, IPs and attack types.
 q = lambda v: shlex.quote(html.escape(v))
 print("TOTAL=" + str(total))
 print("UNIQUE_IPS=" + str(len(ips)))
 print("PROTOCOLS=" + q(s.join(p+":"+str(c) for p,c in protocols.most_common(8))))
-print("TOP_IPS=" + q(s.join(ip+" ("+str(c)+")" for ip,c in ips.most_common(5))))
-print("TOP_PASS=" + q(s.join(p+" ("+str(c)+")" for p,c in passwords.most_common(5))))
-print("TOP_CMDS=" + q(s.join(commands_list[:5])))
-print("TOP_PATHS=" + q(s.join(p+" ("+str(c)+")" for p,c in paths.most_common(5))))
+print("TOP_IPS=" + q(s.join(ip+" ("+str(c)+")" for ip,c in rank_ips.most_common(5))))
 print("ATTACK_TYPES=" + q(s.join(a+":"+str(c) for a,c in attack_types.most_common())))
 PYEOF
 )
@@ -58,7 +56,7 @@ n=$'\n'
 tg() {
     if [[ "${NOTG:-0}" == 1 ]]; then printf '%s\n---\n' "$1"; return; fi
     curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" \
-        -d chat_id="${TELEGRAM_CHAT_ID}" -d text="$1" -d parse_mode="HTML" >/dev/null 2>&1
+        --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=$1" -d parse_mode="HTML" >/dev/null 2>&1
 }
 
 # AI summary: what changed vs the previous 24 h (Claude Haiku; no summary if it fails).
@@ -71,7 +69,7 @@ from datetime import datetime, timezone
 from collections import Counter
 
 now = datetime.now(timezone.utc)
-protos, ips, types = [Counter(), Counter()], [Counter(), Counter()], [Counter(), Counter()]
+protos, ips, types, rank = [Counter(), Counter()], [Counter(), Counter()], [Counter(), Counter()], [Counter(), Counter()]
 with open(os.environ["EVENTS_FILE"]) as f:
     for line in f:
         try:
@@ -82,15 +80,16 @@ with open(os.environ["EVENTS_FILE"]) as f:
             if not 0 <= d <= 1 or ip.startswith(("192.168.", "127.")): continue
             protos[d][e.get("protocol", "?")] += 1
             ips[d][ip] += 1
+            if e.get("protocol") not in ("snmp", "portscan") and e.get("attack_type") not in ("cross_protocol", "event_flood"): rank[d][ip] += 1
             if e.get("attack_type"): types[d][e["attack_type"]] += 1
         except Exception:
             continue
 
 block = lambda d: {"eventos": sum(protos[d].values()), "ips_unicas": len(ips[d]), "protocolos": dict(protos[d].most_common(8)),
-                   "tipos_ataque": dict(types[d].most_common(8)), "top_ips": dict(ips[d].most_common(5))}
+                   "tipos_ataque": dict(types[d].most_common(8)), "top_ips": dict(rank[d].most_common(5))}
 both = set(ips[0]) & set(ips[1])
 data = {"hoy": block(0), "ayer": block(1), "ips_que_repiten": len(both), "ips_nuevas_hoy": len(set(ips[0]) - both),
-        "top_ips_que_repiten": [ip for ip, _ in ips[0].most_common() if ip in both][:5]}
+        "top_ips_que_repiten": [ip for ip, _ in rank[0].most_common() if ip in both][:5]}
 prompt = ("Datos de un honeypot: 'hoy' = últimas 24 h, 'ayer' = las 24 h anteriores. Escribe 3 líneas cortas en español, "
           "sin markdown ni títulos: qué cambia hoy respecto a ayer (volumen, protocolos o tipos de ataque que suben o bajan, "
           "IPs que repiten). Usa solo estos datos, sin inventar ni dar consejos.\n" + json.dumps(data, ensure_ascii=False))
@@ -119,10 +118,7 @@ if [[ ${TOTAL:-0} -gt 0 ]]; then
 📡 ${PROTOCOLS}
 💀 ${ATTACK_TYPES}
 
-🌍 <b>Top IPs:</b> ${TOP_IPS}
-🔗 <b>Top paths:</b> ${TOP_PATHS}"
-    [[ -n "$TOP_PASS" ]] && MSG+=$n"🔑 <b>Passwords:</b> ${TOP_PASS}"
-    [[ -n "$TOP_CMDS" ]] && MSG+=$n"💻 <b>Cmds:</b> ${TOP_CMDS}"
+🌍 <b>Top IPs:</b> ${TOP_IPS}"
     [[ -n "$CANARY_SECTION" ]] && MSG+=$n"$CANARY_SECTION"
     [[ -n "$AI_SUMMARY" ]] && MSG+=$n$n"🤖 <b>Cambios vs ayer:</b>"$n"$AI_SUMMARY"
     tg "$MSG"
@@ -144,6 +140,7 @@ with open(os.environ[\"EVENTS_FILE\"]) as f:
             ts = datetime.strptime(e.get(\"timestamp\",\"\")[:19], \"%Y-%m-%dT%H:%M:%S\").replace(tzinfo=timezone.utc)
             if ts < cutoff: continue
             ip = e.get(\"ip\",\"\")
+            if e.get(\"protocol\") in (\"snmp\", \"portscan\") or e.get(\"attack_type\") in (\"cross_protocol\", \"event_flood\"): continue
             if not ip.startswith(\"192.168.\") and not ip.startswith(\"127.\"): ips[ip] += 1
         except: continue
 for ip, _ in ips.most_common(3): print(ip)

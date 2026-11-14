@@ -16,6 +16,7 @@ const ai       = require('../ai/engine');
 const downloader = require('../core/downloader');
 const { sleep, writeWithJitter } = require('../core/jitter');
 const traps = require('../core/traps');
+const limits = require('../core/limits');
 const hostProfile = require('../core/hostProfile');
 const { safeRegexMatch, normalizeIP } = require('../core/utils');
 
@@ -246,39 +247,53 @@ function getCanaryResponse(command) {
     return null;
 }
 
-// ── Persistent host key (LOW-01) — same fingerprint across restarts ────────
-const HOST_KEY_PATH = path.join(__dirname, '../.host_key');
-let HOST_KEY;
-try {
-    if (fs.existsSync(HOST_KEY_PATH)) {
-        HOST_KEY = { privateKey: fs.readFileSync(HOST_KEY_PATH, 'utf8') };
-    } else {
-        HOST_KEY = crypto.generateKeyPairSync('rsa', {
-            modulusLength: 2048,
-            publicKeyEncoding:  { type: 'spki',  format: 'pem' },
-            privateKeyEncoding: { type: 'pkcs1', format: 'pem' }
-        });
-        fs.writeFileSync(HOST_KEY_PATH, HOST_KEY.privateKey, { mode: 0o600 });
-        logger.info('Generated and saved persistent SSH host key', { protocol: 'ssh' });
-    }
-} catch (err) {
-    // Fallback: ephemeral key if disk write fails (e.g. read-only fs).
-    // This USED to be silent, which hid a real bug for months: the container
-    // runs read_only and .host_key was never mounted, so every restart handed
-    // out a different SSH host key — a rotating host key is a honeypot tell
-    // that Shodan/Censys pick up. Never let this path pass unnoticed again.
-    logger.warn(
-        `Could NOT persist the SSH host key (${err.message}). Falling back to an ` +
-        'EPHEMERAL key: the fingerprint will change on every restart, which is a ' +
-        'honeypot tell. Mount .host_key into the container (see docker-compose.yml).',
-        { protocol: 'ssh' }
-    );
-    HOST_KEY = crypto.generateKeyPairSync('rsa', {
-        modulusLength: 2048,
-        publicKeyEncoding:  { type: 'spki',  format: 'pem' },
-        privateKeyEncoding: { type: 'pkcs1', format: 'pem' }
-    });
+// ssh2 only reads ed25519 private keys in OpenSSH format, so build one from a node keypair.
+function generateEd25519OpenSSH() {
+    const jwk = crypto.generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' });
+    const seed = Buffer.from(jwk.d, 'base64url');
+    const pub = Buffer.from(jwk.x, 'base64url');
+    const str = (b) => { const l = Buffer.alloc(4); l.writeUInt32BE(b.length); return Buffer.concat([l, Buffer.from(b)]); };
+    const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; };
+    const pubBlob = Buffer.concat([str('ssh-ed25519'), str(pub)]);
+    const check = crypto.randomBytes(4);
+    let priv = Buffer.concat([check, check, str('ssh-ed25519'), str(pub), str(Buffer.concat([seed, pub])), str('')]);
+    const pad = (8 - (priv.length % 8)) % 8;
+    priv = Buffer.concat([priv, Buffer.from(Array.from({ length: pad }, (_, i) => i + 1))]);
+    const blob = Buffer.concat([Buffer.from('openssh-key-v1\0'), str('none'), str('none'), str(''), u32(1), str(pubBlob), str(priv)]);
+    return `-----BEGIN OPENSSH PRIVATE KEY-----\n${blob.toString('base64').replace(/(.{70})/g, '$1\n')}\n-----END OPENSSH PRIVATE KEY-----\n`;
 }
+
+// ── Persistent host keys (LOW-01) — same fingerprints across restarts ───────
+// A real OpenSSH offers ecdsa, ed25519 and rsa host keys; RSA alone is a tell.
+// Each one lives in its own file next to .host_key (the RSA one, kept for compatibility).
+const HOST_KEY_PATH = path.join(__dirname, '../.host_key');
+const HOST_KEY_SPECS = [
+    { file: HOST_KEY_PATH, gen: () => crypto.generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs1', format: 'pem' } }).privateKey },
+    { file: HOST_KEY_PATH + '_ecdsa', gen: () => crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1', privateKeyEncoding: { type: 'sec1', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } }).privateKey },
+    { file: HOST_KEY_PATH + '_ed25519', gen: generateEd25519OpenSSH },
+];
+const HOST_KEYS = HOST_KEY_SPECS.map(({ file, gen }) => {
+    try {
+        if (fs.existsSync(file)) return fs.readFileSync(file, 'utf8');
+        const key = gen();
+        fs.writeFileSync(file, key, { mode: 0o600 });
+        logger.info(`Generated and saved persistent SSH host key (${path.basename(file)})`, { protocol: 'ssh' });
+        return key;
+    } catch (err) {
+        // Fallback: ephemeral key if disk write fails (e.g. read-only fs).
+        // This USED to be silent, which hid a real bug for months: the container
+        // runs read_only and .host_key was never mounted, so every restart handed
+        // out a different SSH host key — a rotating host key is a honeypot tell
+        // that Shodan/Censys pick up. Never let this path pass unnoticed again.
+        logger.warn(
+            `Could NOT persist the SSH host key ${path.basename(file)} (${err.message}). Falling back to an ` +
+            'EPHEMERAL key: the fingerprint will change on every restart, which is a ' +
+            'honeypot tell. Mount the key file into the container (see docker-compose.yml).',
+            { protocol: 'ssh' }
+        );
+        return gen();
+    }
+});
 
 function start(customCfg) {
     const cfg = customCfg || config.protocols.ssh;
@@ -390,12 +405,28 @@ function isTarpitCommand(cmd) {
 
 function startInteractiveSSH(cfg) {
     const sshd = new ssh2.Server({
-        hostKeys: [HOST_KEY.privateKey],
+        hostKeys: HOST_KEYS,
+        // Kex order follows the OpenSSH 9.2 sshd the ident claims, limited to what ssh2 implements.
+        // Host keys: ssh2 announces them in the order of HOST_KEY_SPECS and keeps the three RSA
+        // signature names together, so the announced order is rsa-sha2-512, rsa-sha2-256, ssh-rsa,
+        // ecdsa-sha2-nistp256, ssh-ed25519 (a stock Debian 12 sshd has no ssh-rsa and puts rsa-sha2-512
+        // first). ssh-rsa and dh-group14-sha1 stay so old bots that only speak them still log in:
+        // capture matters more than that last bit of fidelity.
+        algorithms: {
+            kex: ['curve25519-sha256', 'curve25519-sha256@libssh.org', 'ecdh-sha2-nistp256', 'ecdh-sha2-nistp384', 'ecdh-sha2-nistp521', 'diffie-hellman-group-exchange-sha256', 'diffie-hellman-group16-sha512', 'diffie-hellman-group18-sha512', 'diffie-hellman-group14-sha256', 'diffie-hellman-group14-sha1'],
+            serverHostKey: ['rsa-sha2-512', 'rsa-sha2-256', 'ssh-rsa', 'ecdsa-sha2-nistp256', 'ssh-ed25519'],
+            cipher: ['chacha20-poly1305@openssh.com', 'aes128-ctr', 'aes192-ctr', 'aes256-ctr', 'aes128-gcm@openssh.com', 'aes256-gcm@openssh.com'],
+            hmac: ['hmac-sha2-256-etm@openssh.com', 'hmac-sha2-512-etm@openssh.com', 'hmac-sha1-etm@openssh.com', 'hmac-sha2-256', 'hmac-sha2-512', 'hmac-sha1'],
+            compress: ['none', 'zlib@openssh.com']
+        },
         // No `banner`: in ssh2 that is a USERAUTH_BANNER printed before the password
         // prompt, which a stock OpenSSH never sends (a honeypot tell).
         ident:    cfg.ident || 'OpenSSH_9.2p1 Debian-2+deb12u3'
     }, (client) => {
         const ip = (client._sock?.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+
+        // Event budget for this connection (SSH keeps its own 10-connection cap below)
+        const budget = limits.eventBudget(normalizeIP(ip), 'ssh', cfg.port || 2222);
 
         const limitStatus = getSSHRateLimitStatus(normalizeIP(ip));
         if (limitStatus > 0) {
@@ -454,25 +485,49 @@ function startInteractiveSSH(cfg) {
 
             logger.info(`Auth attempt user="${sanitizeForLog(username)}" pass="${sanitizeForLog(safePass)}"`, { protocol: 'ssh', ip });
 
-            logEvent({
-                protocol:  'ssh',
-                ip,
-                username,
-                password_hash: ctx.method === 'password'
-                    ? require('crypto').createHash('sha256').update(ctx.password || '').digest('hex').substring(0, 16)
-                    : null,
-                password_length: ctx.method === 'password' ? (ctx.password?.length || 0) : null,
-                auth_method: ctx.method
-            });
-
+            const logAuth = (method, password) => {
+                const authEvent = {
+                    protocol:  'ssh',
+                    ip,
+                    username,
+                    password_hash: password !== undefined
+                        ? require('crypto').createHash('sha256').update(password || '').digest('hex').substring(0, 16)
+                        : null,
+                    password_length: password !== undefined ? (password?.length || 0) : null,
+                    auth_method: method
+                };
+                const authOut = budget.take(authEvent);
+                if (authOut) logEvent(authOut);
+            };
             // Accept ALL credentials — we want them in!
             // MED-02: Artificial delay to throttle brute-force bots and prevent
             // event/report flooding (2-3s random delay simulates real auth latency)
-            setTimeout(() => {
+            const acceptLater = () => setTimeout(() => {
                 try {
                     ctx.accept();
                 } catch (_) {}
             }, 2000 + Math.random() * 1000);
+
+            // Clients that only speak keyboard-interactive: ask for the password (no echo) and
+            // record the answer like a password login.
+            if (ctx.method === 'keyboard-interactive') {
+                ctx.prompt([{ prompt: 'Password: ', echo: false }], (responses) => {
+                    logAuth('keyboard-interactive', String(responses?.[0] ?? ''));
+                    acceptLater();
+                });
+                return;
+            }
+
+            logAuth(ctx.method, ctx.method === 'password' ? ctx.password : undefined);
+
+            // A real sshd refuses "none" and lists the methods it takes. The client then
+            // retries with a password or key, which is accepted and recorded as before.
+            if (ctx.method === 'none') {
+                ctx.reject(['publickey', 'password', 'keyboard-interactive']);
+                return;
+            }
+
+            acceptLater();
         });
 
         client.on('ready', () => {
@@ -483,7 +538,8 @@ function startInteractiveSSH(cfg) {
             // Pre-seed per-client session state
             const sessionState = {
                 cwd: '/root',
-                virtualFS: new Map()
+                virtualFS: new Map(),
+                budget
             };
             // HIGH #6: Reference shared canary contents (not re-read from disk)
             for (const [key, content] of canaryContents.entries()) {
@@ -962,6 +1018,13 @@ async function sendSSHBomb(stream) {
     }
 }
 
+// Log through the connection's event budget (sessionState.budget); true = logged as is.
+function emit(sessionState, event) {
+    const out = sessionState?.budget ? sessionState.budget.take(event) : event;
+    if (out) logEvent(out);
+    return out === event;
+}
+
 // Shared by the interactive shell and exec: download capture, virtual FS updates,
 // gzip bomb and command tarpit. Returns null if the command still needs an answer
 // (canary/static/LLM), otherwise { kind } — plus { cancelTarpit } for a running tarpit,
@@ -984,13 +1047,14 @@ async function runCommandTraps(stream, cmd, ip, cfg, sessionState, exec, onTarpi
     // 2b. Intercept GZIP/ZIP bomb file reads (rationed; over the limits the read is answered normally)
     if (isGzipBombTarget(cmd) && reserveSSHBomb(ip)) {
         logger.warn(`${label} GZIP bomb triggered: ${sanitizeForLog(cmd)}`, { protocol: 'ssh', ip });
-        logEvent({ protocol: 'ssh', ip, command: cmd, ...mode, attack_type: 'ssh_gzip_bomb_triggered' });
-        reporter.report(ip, {
-            protocol: 'ssh',
-            port: cfg.port || 2222,
-            comment: `${label} backup read attempt -> GZIP bomb triggered: ${cmd}`,
-            categories: '22,18'
-        }).catch(() => {});
+        if (emit(sessionState, { protocol: 'ssh', ip, command: cmd, ...mode, attack_type: 'ssh_gzip_bomb_triggered' })) {
+            reporter.report(ip, {
+                protocol: 'ssh',
+                port: cfg.port || 2222,
+                comment: `${label} backup read attempt -> GZIP bomb triggered: ${cmd}`,
+                categories: '22,18'
+            }).catch(() => {});
+        }
 
         try {
             await sendSSHBomb(stream);
@@ -1004,13 +1068,14 @@ async function runCommandTraps(stream, cmd, ip, cfg, sessionState, exec, onTarpi
     // 2c. Intercept SSH Command Tarpit
     if (isTarpitCommand(cmd)) {
         logger.warn(`${label} command tarpit triggered: ${sanitizeForLog(cmd)}`, { protocol: 'ssh', ip });
-        logEvent({ protocol: 'ssh', ip, command: cmd, ...mode, attack_type: 'ssh_command_tarpit_triggered' });
-        reporter.report(ip, {
-            protocol: 'ssh',
-            port: cfg.port || 2222,
-            comment: `${label} command tarpit triggered for command: "${cmd}"`,
-            categories: '22,18'
-        }).catch(() => {});
+        if (emit(sessionState, { protocol: 'ssh', ip, command: cmd, ...mode, attack_type: 'ssh_command_tarpit_triggered' })) {
+            reporter.report(ip, {
+                protocol: 'ssh',
+                port: cfg.port || 2222,
+                comment: `${label} command tarpit triggered for command: "${cmd}"`,
+                categories: '22,18'
+            }).catch(() => {});
+        }
 
         const cancelTarpit = traps.tarpitSSHCommand(stream, cmd, onTarpitDone);
         return { kind: 'tarpit', cancelTarpit };
@@ -1113,7 +1178,7 @@ async function runFakeShell(stream, ip, cfg, sessionState) {
                 }
 
                 if (cmd) {
-                    logEvent({ protocol: 'ssh', ip, command: cmd });
+                    emit(sessionState, { protocol: 'ssh', ip, command: cmd });
 
                     // 1-2c. Download, virtual FS, gzip bomb, command tarpit
                     const trap = await runCommandTraps(stream, cmd, ip, cfg, sessionState, false, () => {
@@ -1189,7 +1254,7 @@ async function runFakeShell(stream, ip, cfg, sessionState) {
 // ─── Handle non-interactive exec commands ─────────────────────────────────────
 async function handleExecCommand(stream, command, ip, cfg, sessionState) {
     command = (command || '').substring(0, 4096);
-    logEvent({ protocol: 'ssh', ip, command, mode: 'exec' });
+    emit(sessionState, { protocol: 'ssh', ip, command, mode: 'exec' });
     const isClosed = () => stream.destroyed || stream.writableEnded;
 
     // 1-2c. Download, virtual FS, gzip bomb, command tarpit
