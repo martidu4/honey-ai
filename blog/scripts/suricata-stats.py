@@ -35,13 +35,15 @@ compressed = [f for f in log_files if f.endswith('.gz')]
 
 raw_lines = []
 
-# No shell: file names and the date go to grep as plain arguments
+# No shell: file names and the date go to grep as plain arguments.
+# Streamed line by line, keeping only alerts: a full day of eve.json is over 1 GB.
 try:
     for tool, files in (("grep", uncompressed), ("zgrep", compressed)):
         if files:
-            res = subprocess.run([tool, "-E", "-h", "-e", pattern, *files],
-                                 capture_output=True, text=True, errors='ignore')
-            raw_lines.extend(l for l in res.stdout.splitlines() if '"event_type":"alert"' in l)
+            with subprocess.Popen([tool, "-E", "-h", "-e", pattern, *files],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  text=True, errors='ignore') as proc:
+                raw_lines.extend(l for l in proc.stdout if '"event_type":"alert"' in l)
 except Exception:
     pass
 
