@@ -148,8 +148,8 @@ If you want HTTPS with automatic TLS:
 ```
 your-domain.com {
     header -Via
-    header Server "Apache/2.4.51 (Ubuntu)"
-    header X-Powered-By "PHP/8.1.2"
+    header Server "Apache/2.4.57 (Debian)"
+    header X-Powered-By "PHP/8.1.27"
     
     reverse_proxy localhost:8081 {
         header_up X-HoneyAI-Secret "your_secret_here"

@@ -15,6 +15,14 @@ trap 'echo "[ERR] Failed at line $LINENO: $BASH_COMMAND" | tee -a "$LOG"' ERR
 
 source "$ENV_FILE"
 
+# Own public IP (OWN_DDNS_HOST in .env, or OWN_IP directly): left out like 192.168./127.
+# No name or no answer = no filter.
+OWN_IP="${OWN_IP:-}"
+if [[ -z "$OWN_IP" && -n "${OWN_DDNS_HOST:-}" ]]; then
+    OWN_IP=$(getent ahostsv4 "$OWN_DDNS_HOST" 2>/dev/null | awk 'NR==1{print $1}') || OWN_IP=""
+fi
+[[ "$OWN_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || OWN_IP=""
+
 BLOG_DIR="${BLOG_DIR:-/mnt/ssd/www/honeypot-blog}"
 CONTENT_DIR="${BLOG_DIR}/src/content/reports"
 TODAY=${TODAY:-$(date '+%Y-%m-%d')}
@@ -38,7 +46,8 @@ HONEYAI_STATS_SCRIPT="${HONEYAI_STATS_SCRIPT:-${HONEYAI_DIR}/honeyai-stats.py}"
 
 if [[ -f "$HONEYAI_JSON_FILE" && -f "$HONEYAI_STATS_SCRIPT" ]]; then
     log "Parsing HoneyAI events..."
-    HONEYAI_JSON=$(python3 "$HONEYAI_STATS_SCRIPT" "$HONEYAI_JSON_FILE" "$TODAY" 2>/dev/null || echo "{}")
+    # Own-IP events never reach the stats; with no OWN_IP the pattern matches nothing
+    HONEYAI_JSON=$(python3 "$HONEYAI_STATS_SCRIPT" <(grep -avF "\"ip\":\"${OWN_IP:-none}\"" "$HONEYAI_JSON_FILE") "$TODAY" 2>/dev/null || echo "{}")
     
     get_val() {
         echo "$HONEYAI_JSON" | python3 -c "import sys, json; print(json.load(sys.stdin).get('$1', $2))" 2>/dev/null || echo "$2"

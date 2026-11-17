@@ -1014,7 +1014,7 @@ your request.</p>
 };
 
 function serverBanner() {
-    return config.protocols?.http?.fake_server_header || 'Apache/2.4.51 (Ubuntu)';
+    return config.protocols?.http?.fake_server_header || 'Apache/2.4.57 (Debian)';
 }
 
 function getFallback(protocol, context = {}) {

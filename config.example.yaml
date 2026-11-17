@@ -19,7 +19,7 @@ protocols:
   http:
     enabled: true
     port: 8081                # Caddy proxies :8085 → :8081
-    fake_server_header: "Apache/2.4.51 (Ubuntu)"
+    fake_server_header: "Apache/2.4.57 (Debian)"
 
   ssh:
     enabled: true

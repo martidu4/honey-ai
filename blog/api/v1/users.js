@@ -20,7 +20,7 @@ export default async function handler(req, res) {
   // Fake user data response
   res.setHeader('Content-Type', 'application/json');
   res.setHeader('Server', 'Apache/2.4.57 (Debian)');
-  res.setHeader('X-Powered-By', 'PHP/8.1.2');
+  res.setHeader('X-Powered-By', 'PHP/8.1.27');
   res.setHeader('X-Total-Count', '4');
   res.setHeader('X-Page', '1');
   return res.status(200).json({

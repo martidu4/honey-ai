@@ -131,7 +131,7 @@ export default async function handler(req, res) {
     // Fake Apache-looking response, dripped byte by byte
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Server', 'Apache/2.4.57 (Debian)');
-    res.setHeader('X-Powered-By', 'PHP/8.1.2');
+    res.setHeader('X-Powered-By', 'PHP/8.1.27');
     res.writeHead(200);
 
     const fakeBody = '<!DOCTYPE html><html><head><title>403 Forbidden</title></head><body><h1>Forbidden</h1><p>You don\'t have permission to access this resource.</p><hr><address>Apache/2.4.57 (Debian) Server at honey-ai.dev Port 443</address></body></html>';
@@ -200,7 +200,7 @@ export default async function handler(req, res) {
     }
     res.setHeader('Content-Type', contentType);
     res.setHeader('Server', 'Apache/2.4.57 (Debian)'); // Camuflar Caddy/Galah
-    res.setHeader('X-Powered-By', 'PHP/8.1.2');
+    res.setHeader('X-Powered-By', 'PHP/8.1.27');
     return res.status(galahRes.status).send(body);
 
   } catch (err) {

@@ -307,7 +307,7 @@ function generateWebMaze(req, res) {
     }).join('')}
   </table>
   <div class="footer">
-    Apache/2.4.51 (Ubuntu) Server at prod-server-01.internal Port 80
+    Apache/2.4.57 (Debian) Server at prod-server-01.internal Port 80
   </div>
 </body>
 </html>

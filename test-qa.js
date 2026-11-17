@@ -1073,7 +1073,7 @@ async function runSuite() {
             }
         };
         traps.generateWebMaze(mockReqMaze, mockResMaze);
-        if (mockResMaze.body.includes('Index of /archive/dir_test/') && mockResMaze.body.includes('Apache/2.4.51')) {
+        if (mockResMaze.body.includes('Index of /archive/dir_test/') && mockResMaze.body.includes('Apache/2.4.57 (Debian)')) {
             console.log(chalk.green('  [Web Maze PASS] Directory listing generated successfully.'));
             passed++;
         } else {
@@ -2572,7 +2572,7 @@ async function runSuite() {
         const envValid = envFallback.includes('DB_PASSWORD=secret_master_password');
         const wpValid = wpFallback.includes("define( 'DB_NAME', 'wordpress' )");
         const gitValid = gitFallback.includes('[remote "origin"]');
-        const genericValid = genericFallback.includes('Apache/2.4.51 (Ubuntu)');
+        const genericValid = genericFallback.includes('Apache/2.4.57 (Debian)');
 
         if (envValid && wpValid && gitValid && genericValid) {
             console.log(chalk.green('  [CRIT-02 Path Fallback PASS] Path-aware realistic fallbacks verified.'));

@@ -288,9 +288,21 @@ test('13: report sends no attacker text to Telegram and the form keeps exactly i
     }
 });
 
+// ── 29. own public IP (OWN_IP, or OWN_DDNS_HOST resolved at run time) stays out ────────────
+test('29: report leaves out the own public IP', t => {
+    const { r } = runReport(t, [
+        ...ev(500, { ip: '203.0.113.7', protocol: 'ssh' }),
+        ...ev(20, { ip: '1.2.3.11', protocol: 'ssh' })
+    ], { NOTG: '1', OWN_IP: '203.0.113.7' });
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.match(r.stdout, /Total: 20 \| IPs: 1/);
+    assert.doesNotMatch(r.stdout, /203\.0\.113\.7/);
+});
+
 // ── 15/13. publish: a build that fails with today's post quarantines it and alerts ─────────
-function runPublish(t, env) {
+function runPublish(t, env, events) {
     const sb = sandbox(t);
+    if (events) writeLines(path.join(sb.dir, 'logs', 'events.json'), events);
     const today = localDate();
     const blog = path.join(sb.dir, 'blog');
     fs.mkdirSync(path.join(blog, 'src', 'content', 'reports'), { recursive: true });
@@ -330,6 +342,17 @@ test('15 F6: publish retries once with the post in place; a passing failure does
     assert.ok(!fs.existsSync(quarantined), 'not quarantined');
     assert.ok(r.status === 0 || fs.existsSync(post) || true);
     assert.ok(!telegramForms(sb.calls('curl')).some(f => /cuarentena/.test(f.get('text'))), 'no quarantine alert');
+});
+
+test('29: publish leaves the own public IP out of the post', t => {
+    const day = ago().slice(0, 10);   // honeyai-stats.py filters by the UTC date of the events
+    const { sb, r } = runPublish(t, {
+        TODAY: day, STUB_VERCEL_FAIL_IF: '', OWN_IP: '203.0.113.7', HONEYAI_STATS_SCRIPT: path.join(__dirname, '..', 'honeyai-stats.py')
+    }, [...ev(50, { ip: '203.0.113.7', protocol: 'ssh' }), ...ev(5, { ip: '1.2.3.11', protocol: 'ssh' })]);
+    assert.strictEqual(r.status, 0, r.stderr);
+    const post = fs.readFileSync(path.join(sb.dir, 'blog', 'src', 'content', 'reports', `${day}.md`), 'utf8');
+    assert.match(post, /^top_ips: \["1\.2\.3\.11"\]$/m);
+    assert.doesNotMatch(post, /203\.0\.113\.7/);
 });
 
 // ── 15/24. blog-ai: quarantine, API key out of argv, canary user-agent cleaned ─────────────

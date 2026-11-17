@@ -9,12 +9,22 @@ ENV_FILE="${ENV_FILE:-${SCRIPTS_DIR}/.env}"
 export EVENTS_FILE="${EVENTS_FILE:-${HONEYAI_DIR}/logs/events.json}"
 source "$ENV_FILE"
 
+# Own public IP (OWN_DDNS_HOST in .env, or OWN_IP directly): left out like 192.168./127.
+# No name or no answer = no filter.
+OWN_IP="${OWN_IP:-}"
+if [[ -z "$OWN_IP" && -n "${OWN_DDNS_HOST:-}" ]]; then
+    OWN_IP=$(getent ahostsv4 "$OWN_DDNS_HOST" 2>/dev/null | awk 'NR==1{print $1}') || OWN_IP=""
+fi
+[[ "$OWN_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || OWN_IP=""
+export OWN_IP
+
 STATS=$(python3 << "PYEOF"
 import json, os, shlex, html
 from datetime import datetime, timedelta, timezone
 from collections import Counter
 
 cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+OWN = os.environ.get("OWN_IP") or None
 # rank_ips: the top list leaves out snmp/portscan, whose source IP can be forged, and
 # cross_protocol (a browser sent to the wrong port) and event_flood (the core's flood summary)
 NO_RANK = ("cross_protocol", "event_flood")
@@ -29,7 +39,7 @@ with open(os.environ["EVENTS_FILE"], "r") as f:
             t = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
             if t < cutoff: continue
             ip = e.get("ip","")
-            if ip.startswith("192.168.") or ip.startswith("127."): continue
+            if ip.startswith("192.168.") or ip.startswith("127.") or ip == OWN: continue
             total += 1
             protocols[e.get("protocol","?")] += 1
             ips[ip] += 1
@@ -69,6 +79,7 @@ from datetime import datetime, timezone
 from collections import Counter
 
 now = datetime.now(timezone.utc)
+OWN = os.environ.get("OWN_IP") or None
 protos, ips, types, rank = [Counter(), Counter()], [Counter(), Counter()], [Counter(), Counter()], [Counter(), Counter()]
 with open(os.environ["EVENTS_FILE"]) as f:
     for line in f:
@@ -77,7 +88,7 @@ with open(os.environ["EVENTS_FILE"]) as f:
             t = datetime.strptime(e.get("timestamp", "")[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
             d = int((now - t).total_seconds() // 86400)
             ip = e.get("ip", "")
-            if not 0 <= d <= 1 or ip.startswith(("192.168.", "127.")): continue
+            if not 0 <= d <= 1 or ip.startswith(("192.168.", "127.")) or ip == OWN: continue
             protos[d][e.get("protocol", "?")] += 1
             ips[d][ip] += 1
             if e.get("protocol") not in ("snmp", "portscan") and e.get("attack_type") not in ("cross_protocol", "event_flood"): rank[d][ip] += 1
@@ -141,7 +152,7 @@ with open(os.environ[\"EVENTS_FILE\"]) as f:
             if ts < cutoff: continue
             ip = e.get(\"ip\",\"\")
             if e.get(\"protocol\") in (\"snmp\", \"portscan\") or e.get(\"attack_type\") in (\"cross_protocol\", \"event_flood\"): continue
-            if not ip.startswith(\"192.168.\") and not ip.startswith(\"127.\"): ips[ip] += 1
+            if not ip.startswith(\"192.168.\") and not ip.startswith(\"127.\") and ip != (os.environ.get(\"OWN_IP\") or None): ips[ip] += 1
         except: continue
 for ip, _ in ips.most_common(3): print(ip)
 " 2>/dev/null)

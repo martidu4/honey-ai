@@ -136,7 +136,7 @@ function start(customPort) {
     if (!cfg?.enabled && !customPort) return;
     const port = customPort || cfg.port;
     // One Server value everywhere: in production Caddy forces this same header on every reply
-    const serverHeader = cfg?.fake_server_header || 'Apache/2.4.51 (Ubuntu)';
+    const serverHeader = cfg?.fake_server_header || 'Apache/2.4.57 (Debian)';
 
     const app = express();
     // Strict body size — no multi-MB payloads to the LLM
@@ -175,7 +175,7 @@ function start(customPort) {
     // Set convincing fake server headers
     app.use((req, res, next) => {
         res.setHeader('Server', serverHeader);
-        res.setHeader('X-Powered-By', 'PHP/8.1.2');
+        res.setHeader('X-Powered-By', 'PHP/8.1.27');
         
         // Remove standard security headers Express or other things might set
         res.removeHeader('X-Content-Type-Options');

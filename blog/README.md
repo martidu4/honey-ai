@@ -276,6 +276,7 @@ Monitors repeat offenders. When an IP exceeds a threshold of attacks, it gets "g
    TELEGRAM_CHAT_ID=your_chat_id
    ANTHROPIC_API_KEY=your_key      # Optional, blog post + report summary
    CROWDSEC_CTI_KEY=your_key       # Optional, CTI lookup in the report
+   OWN_DDNS_HOST=home.example.org  # Optional, your own public IP (resolved each run) stays out of the report and the post
    VERCEL_TOKEN=your_vercel_token  # For auto-deploy
    EOF
    ```
