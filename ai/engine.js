@@ -704,6 +704,17 @@ ${safeInput}
 </attacker_payload>
 Generate the protocol response (raw output only):`;
 
+    // ── HTTP session budget: same 5 LLM pages per IP as the shells ──
+    // A sequential crawler waits for each ~15 s CPU reply, so it stays under the
+    // 5/min rate limit below and kept Ollama at full load for as long as it ran.
+    if (protocol === 'http') {
+        const httpCount = _sessionLLMCount.get(context.ip) || 0;
+        if (httpCount >= MAX_LLM_PER_SESSION) {
+            logger.info(`HTTP LLM budget exhausted (${httpCount}/${MAX_LLM_PER_SESSION}), static fallback: ${String(context.path || '').substring(0, 80)}`, { protocol: 'http', ip: context.ip });
+            return getFallback(protocol, context);
+        }
+    }
+
     // ── Rate limit check: drop to fallback if IP is over quota ──
     if (!_checkIpRateLimit(context.ip)) {
         logger.warn(`Rate limited ${context.ip} — too many LLM requests (${protocol})`, { protocol });

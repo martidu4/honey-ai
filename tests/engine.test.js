@@ -217,6 +217,24 @@ test('19 engine: echo works through the ssh.js prefixes, even with the LLM budge
     assert.equal(await ai.generate({ protocol: 'ssh', attackerInput: 'Non-interactive exec command: nosuchtool2', context: { ip } }), '-bash: nosuchtool2: command not found');
 });
 
+test('engine: HTTP gets the same per-IP LLM budget as the shells (crawler kept Ollama busy)', async () => {
+    const ai = require('../ai/engine');
+    ai._resetAiCache();
+    const ip = nextIP();
+    const orig = axios.post;
+    let calls = 0;
+    axios.post = async () => { calls++; return { data: { message: { content: '<html><body>ok</body></html>' } } }; };
+    try {
+        for (let i = 0; i < 8; i++) {
+            await ai.generate({ protocol: 'http', attackerInput: `GET /crawl${i}`, context: { ip, path: `/crawl${i}` } });
+        }
+        assert.equal(calls, 5, 'only the first 5 unknown paths reach Ollama');
+        assert.equal(await ai.generate({ protocol: 'http', attackerInput: 'GET /crawl99', context: { ip, path: '/crawl99' } }), ai.getFallback('http', { path: '/crawl99' }));
+        await ai.generate({ protocol: 'http', attackerInput: 'GET /other', context: { ip: nextIP(), path: '/other' } });
+        assert.equal(calls, 6, 'another IP still gets an AI page');
+    } finally { axios.post = orig; }
+});
+
 test('19 engine: fallbacks name the command and carry no fixed Apache/127.0.0.1 text', () => {
     const ai = require('../ai/engine');
     assert.equal(ai.getFallback('ssh', { cmd: 'foo bar' }), '-bash: foo: command not found');
