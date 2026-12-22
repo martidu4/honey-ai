@@ -45,9 +45,7 @@ HoneyAI goes beyond passive logging — it actively wastes attacker resources, e
 - Holds the attacker's connection thread open for minutes
 - Cleans up on socket error/close
 
-**Used by:**
-- SSH tarpit (Endlessh-style infinite banner)
-- Any TCP protocol that wants to slow-play the response
+**Used by:** nothing yet. It is an exported helper for new handlers; the SSH tarpit has its own loop.
 
 ---
 
@@ -79,7 +77,7 @@ HoneyAI goes beyond passive logging — it actively wastes attacker resources, e
          → 💣 5GB GZIP bomb
 ```
 
-**Triggered by:** Requests to common admin paths: `/admin`, `/wp-admin`, `/backup`, `/phpmyadmin`, `/manager`, `/cpanel`, etc.
+**Triggered by:** Requests to `/admin`, `/wp-admin`, `/backup`, `/db`, `/administrator`, `/wp-login.php`, `/phpmyadmin`, `/console`, or anything below them.
 
 ---
 
@@ -92,19 +90,18 @@ HoneyAI goes beyond passive logging — it actively wastes attacker resources, e
 | `ping` | Infinite ICMP replies (1/sec), never stops |
 | `find` / `grep` | Drips 15 fake file paths at 500ms each |
 | `nmap` / `masscan` | Fake scan progress 0-100% at 3s intervals |
-| Other commands | Generic "Scanning database resources..." dots |
 
 ---
 
 ## 7. MySQL Rogue INFILE (`makeMySQLInfileRequest`)
 
-**What it does:** Exploits MySQL's `LOAD DATA LOCAL INFILE` protocol to exfiltrate files from the attacker's machine.
+**What it does:** Uses MySQL's `LOAD DATA LOCAL INFILE` protocol to ask the attacker's client for a local file.
 
 **How it works:**
 - MySQL protocol allows the server to request the client to send a local file
-- After completing the fake login handshake, sends an INFILE request
-- Target files: `/etc/passwd`, `.bash_history`, `.ssh/id_rsa`, `.my.cnf`
-- If the attacker's MySQL client has `local-infile` enabled, we get their files
+- After the fake login, a suspicious query (`SHOW DATABASES`, `SHOW TABLES`, …) triggers an INFILE request
+- Requested file: `/etc/passwd` or `C:\Windows\win.ini` (random)
+- If the attacker's MySQL client has `local-infile` enabled, it sends the file. Only its size is logged (up to 4 MB), the content is discarded
 
 **Format:** `[3-byte length][1-byte seq][0xfb][filename]`
 
@@ -136,14 +133,22 @@ HoneyAI goes beyond passive logging — it actively wastes attacker resources, e
 
 **Delivery:**
 - Base64-encoded, injected before `</body>` via `eval(atob(...))`
-- Only injected for browser User-Agents (skips curl, wget, bots)
+- Skipped for User-Agents that are not a browser (curl, wget, bots). Requests with no User-Agent do get it
 - Data POSTed to `/api/fingerprint` and logged as JSON-L event
 
 ---
 
 ## 10. Reverse Port Scan (Backfire) (`scanAttackerBack`)
 
-**What it does:** When an attacker connects, HoneyAI scans THEM back.
+**Off by default.** Set `backfire.enabled: true` to turn it on. Scanning a third party without permission is illegal in many countries, and attacker IPs are often compromised machines of someone innocent. The passive Shodan lookup needs no scan (see [REPORTING.md](REPORTING.md)).
+
+**What it does:** Port-scans the attacker's IP after one of these events:
+- Browser fingerprint received (`POST /api/fingerprint`)
+- MySQL INFILE trap completed
+- MSSQL login
+- HTTP proxy request
+- MCP tool call
+- Samba event
 
 **Scanned ports:** 22 (SSH), 23 (Telnet), 80 (HTTP), 443 (HTTPS), 8080, 8443
 
@@ -154,9 +159,9 @@ HoneyAI goes beyond passive logging — it actively wastes attacker resources, e
 - Bounded cache (1,000 IPs max, evicts oldest)
 
 **On discovery:**
-- Logs open ports to `events.jsonl`
+- Logs open ports to `events.json`
 - Performs reverse DNS (PTR) lookup
-- Sends Telegram alert: `💥 Attacker 1.2.3.4 (hostname) — Open ports: 22, 80`
+- Sends Telegram alert: `💥 [Operation Spine] Attacker 1.2.3.4 (hostname) scanned. Open ports: 22, 80 (Public services exposed on the internet).`
 
 ---
 
@@ -164,7 +169,7 @@ HoneyAI goes beyond passive logging — it actively wastes attacker resources, e
 
 **Problem:** Static/template responses return in ~5ms, AI responses in ~8-20s. An attacker can measure response times to detect which responses are real (AI) vs templates.
 
-**Solution:** All HTTP responses go through `addJitter()` middleware that adds 150-800ms random delay.
+**Solution:** A middleware in `protocols/http.js` adds a random 150-800ms delay (`sleep()` from `core/jitter.js`) to every HTTP response except `/health` and `/api/fingerprint`.
 
 ```
 Before jitter:
@@ -188,7 +193,7 @@ This makes template responses look like a slow Apache+PHP server instead of inst
 - Listens on port `8000` (configurable).
 - Advertises standard JSON-RPC tools (`get_database_credentials`, `execute_system_command`, `read_private_ssh_key`).
 - When a client attempts to execute any tool, it intercepts the call, returns a convincing permission error, and issues a critical alert log with `"action": "tarpit"` and `"severity": "critical"`.
-- Triggers a reverse portscan backfire and reports the attacker's IP.
+- Reports the attacker's IP. If backfire is on (section 10), it also port-scans it.
 
 ---
 
@@ -197,7 +202,7 @@ This makes template responses look like a slow Apache+PHP server instead of inst
 **What it does:** Dynamically redirects all TCP traffic from severe attackers to the local Endlessh tarpit (port `2224`) at the firewall level.
 
 **How it works:**
-- When HoneyAI core identifies a high-severity attack (such as a prompt injection attempt, a successful MySQL rogue server exfiltration, or a decoy MCP tool call), it logs the event to `events.json` with the flag `"action": "tarpit"`.
+- When HoneyAI core identifies a high-severity attack (such as a prompt injection attempt, a triggered MySQL rogue INFILE trap, or a decoy MCP tool call), it logs the event to `events.json` with the flag `"action": "tarpit"`.
 - A host-level script `scripts/honeyai-tarpit-redirect.sh` (running via cron every minute on the host) parses `events.json`.
 - When it detects an offending IP, it adds a dynamic prerouting redirect rule in `iptables`:
   ```bash

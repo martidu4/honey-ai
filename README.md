@@ -13,7 +13,9 @@ Replaces Cowrie · Galah · OpenCanary · Endlessh — with a single Node.js ser
 [![Docker](https://img.shields.io/badge/Docker-ready-2496ED)](docker-compose.yml)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
-<img src="docs/demo.png" alt="HoneyAI catching attackers in real-time" width="700">
+<img src="docs/dashboard.png" alt="HoneyAI management dashboard showing local test traffic" width="700">
+
+<sub>Management dashboard with local test traffic</sub>
 
 </div>
 
@@ -31,7 +33,7 @@ Instead of static responses, the AI **reads the attacker's payload** and generat
 - 📂 Directory scan → Fake `backup.zip`, `.env`, `config.php`, `sql_dump.tar.gz`
 - 🎣 Cat sensitive files → Fake AWS credentials, SSH keys, database passwords
 
-Every attacker IP is automatically reported to **5 threat intelligence platforms**.
+Attacker IPs can be reported automatically to **4 threat intelligence platforms** (AbuseIPDB, AlienVault OTX, SANS DShield, Blocklist.de), and captured malware samples to VirusTotal. Each platform is off until you add its API key, and an IP is sent at most once every 24 hours.
 
 ---
 
@@ -42,10 +44,10 @@ Every attacker IP is automatically reported to **5 threat intelligence platforms
 | 🤖 **MCP Server** | Decoy Model Context Protocol (MCP) server on port `8000` to trap compromised AI assistants (Cursor, Claude Code) |
 | ✍️ **Custom Commands** | Low-code custom SSH/Telnet static/regex overrides directly in `config.yaml` with capture group backreferences |
 | 🛡️ **Tarpit Redirection** | Host-level active defense script (`honeyai-tarpit-redirect.sh`) to firewall severe attackers to Endlessh |
-| 🌐 **HTTP/HTTPS** | Catch-all web honeypot. Mimics WordPress, Apache, phpMyAdmin, Laravel. Replaces [Galah](https://github.com/0x4D31/galah) |
+| 🌐 **HTTP** | Catch-all web honeypot. Mimics WordPress, Apache, phpMyAdmin, Laravel. Replaces [Galah](https://github.com/0x4D31/galah). For HTTPS, put a reverse proxy in front |
 | 🔑 **SSH** | Interactive fake bash shell with canary filesystem. Accepts all credentials. Replaces [Cowrie](https://github.com/cowrie/cowrie) |
-| 🧲 **SSH Tarpit** | Infinite banner on configurable ports. Replaces [Endlessh](https://github.com/skeeto/endlessh) |
-| 📁 **FTP** | Fake vsFTPd with AI-generated directory listings |
+| 🧲 **SSH Tarpit** *(off by default)* | Infinite banner on configurable ports. Replaces [Endlessh](https://github.com/skeeto/endlessh) |
+| 📁 **FTP** | Fake vsFTPd with a fixed bait directory listing |
 | 📟 **Telnet** | Fake router/switch CLI (Cisco IOS style with static `show` commands) |
 | 📧 **SMTP** | Fake mail server — accepts and logs all messages |
 | 🗄️ **MySQL** | Fake MySQL 8.0 — handshake + rogue server + query responses |
@@ -53,14 +55,14 @@ Every attacker IP is automatically reported to **5 threat intelligence platforms
 | 🐙 **Git** | Git protocol honeypot with infinite-refs tarpit |
 | 🖥️ **VNC** | RFB 3.8 protocol handshake trap |
 | 💻 **RDP** | RDP protocol handshake trap |
-| 🗃️ **MSSQL** | Fake SQL Server 2019 — TDS prelogin + login handshake |
-| 📡 **SNMP** | Fake SNMP v1/v2c agent — sysDescr, sysName, sysUptime |
-| 🌐 **HTTP Proxy** | Fake Squid proxy — captures CONNECT tunnels |
-| 📁 **Samba/SMB** | Passive log monitor for Samba full audit log (`samba.js`) |
-| 🛡️ **Port Scans** | Passive log monitor for iptables syslog port scan events (`portscan.js`) |
+| 🗃️ **MSSQL** *(off by default)* | Fake SQL Server 2012 — TDS prelogin + login, captures credentials |
+| 📡 **SNMP** *(off by default)* | Fake SNMP v1/v2c agent — sysDescr, sysName, sysUptime |
+| 🌐 **HTTP Proxy** *(off by default)* | Fake Squid proxy — logs every request and CONNECT attempt, answers 403, never opens a tunnel |
+| 📁 **Samba/SMB** *(off by default)* | Passive log monitor for Samba full audit log (`samba.js`) |
+| 🛡️ **Port Scans** *(off by default)* | Passive log monitor for iptables syslog port scan events (`portscan.js`) |
 | 💣 **GZIP Bombs** | Delivers compressed payload bombs to scanners |
-| 📡 **Reporting** | Auto-reports to AbuseIPDB, OTX, DShield, Blocklist.de, VirusTotal |
-| 📲 **Telegram** | Real-time attack notifications via Telegram bot |
+| 📡 **Reporting** | Attacker IPs to AbuseIPDB, OTX, DShield and Blocklist.de; malware samples to VirusTotal |
+| 📲 **Telegram** | Attack notifications via Telegram bot, at most one per IP every 24 hours |
 | 🤖 **Any LLM** | Works with Ollama (local) or any OpenAI-compatible API |
 | ⚡ **Smart Throttle** | Per-IP session budget (first N commands use AI, then static fallback) — prevents CPU abuse from bot swarms |
 
@@ -68,7 +70,7 @@ Every attacker IP is automatically reported to **5 threat intelligence platforms
 
 ## Quick Start (bare metal)
 
-> **🐳 Docker?** Skip to [Docker Deployment](#-docker-deployment) for a one-command setup.
+> **🐳 Docker?** Skip to [Docker Deployment](#-docker-deployment).
 
 ### Requirements
 
@@ -89,39 +91,53 @@ npm install -g pnpm
 git clone https://github.com/martidu4/honey-ai.git
 cd honey-ai
 pnpm install             # npm/yarn will be rejected — pnpm only
-pnpm run setup           # Interactive wizard — configures AI, reporting, canary tokens
-pnpm start               # 🍯 All protocols start listening
+pnpm run setup           # Interactive wizard — configures AI, reporting, protocols
+pnpm start               # 🍯 Starts every protocol enabled in config.yaml
 ```
 
 The setup wizard will ask you for:
 - Your Ollama URL and model (or OpenAI-compatible API)
 - AbuseIPDB, OTX, DShield, Blocklist.de, VirusTotal API keys *(all optional)*
 - Telegram bot for attack notifications *(optional)*
+- Which protocols to enable
 
-Configuration is saved to `config.yaml` which is **gitignored** and never committed.
+API keys are saved to `.env` and everything else to `config.yaml`. Both are **gitignored**.
 
 ---
 
 ## 🐳 Docker Deployment
 
-The fastest way to get started — one command, everything included:
+> **⚠️ Before you start:** the container publishes port **22**. Move your real SSH server to another port first, or you will lose access to it or the container will not start.
 
 ```bash
 git clone https://github.com/martidu4/honey-ai.git
 cd honey-ai
 cp config.example.yaml config.yaml
+mkdir -p logs
 
-# Start everything (Ollama + model download + HoneyAI)
+# SSH host keys. The container is read-only and cannot create them.
+ssh-keygen -q -t rsa -b 2048 -N '' -C '' -f .host_key
+ssh-keygen -q -t ed25519 -N '' -C '' -f .host_key_ed25519
+ssh-keygen -q -t ecdsa -b 256 -N '' -C '' -f .host_key_ecdsa
+
+# The container runs as UID 1000. If your user has another UID:
+#   sudo chown -R 1000:1000 logs .host_key*
+
+# Start Ollama, the model download and HoneyAI
 docker compose up -d
 
 # Follow logs
 docker compose logs -f honeyai
 ```
 
-Docker Compose automatically:
+Docker Compose:
 - Starts **Ollama** with persistent model storage
 - Pulls the configured model on first run (default: `qwen2.5:1.5b`)
-- Starts **HoneyAI** with all 17 protocols + passive detectors
+- Starts **HoneyAI** with the protocols enabled in `config.yaml`. The example config turns on 11: HTTP, SSH, FTP, Telnet, SMTP, MySQL, Redis, Git, VNC, RDP and MCP
+
+Off in the example config: SSH tarpit, HTTP proxy, MSSQL, SNMP, Samba and port-scan detection. Compose already publishes MSSQL and SNMP, so set `protocols.mssql.port: 14330` and `protocols.snmp.port: 16100` when you enable them. It does not publish the HTTP proxy or the tarpit ports; add them to `ports:` if you want them.
+
+Compose also mounts `/var/log/syslog` and `/var/log/samba` from the host for the passive detectors. If your host does not have them, remove those two lines: Docker would create empty directories in their place.
 
 To use a different model:
 ```bash
@@ -135,6 +151,8 @@ ABUSEIPDB_KEY=your_key
 TELEGRAM_TOKEN=your_bot_token
 TELEGRAM_CHAT=your_chat_id
 ```
+
+A reporting platform turns itself on when its key is set. Telegram also needs `notifications.telegram.enabled: true` in `config.yaml`.
 
 ### Using an External LLM Server
 
@@ -157,10 +175,10 @@ This is useful when deploying HoneyAI on low-power devices (e.g. Raspberry Pi) w
 ```
 Internet attackers
         │
-        ├─ :80/8080  → HTTP honeypot   (Express + AI responses)
+        ├─ :80/8081  → HTTP honeypot   (Express + AI responses)
         ├─ :22/2222  → SSH honeypot    (ssh2 + AI interactive shell)
-        ├─ :222/2200 → SSH tarpit      (Endlessh-style infinite banner)
-        ├─ :21       → FTP honeypot    (TCP + AI)
+        ├─ :222/2200 → SSH tarpit*     (Endlessh-style infinite banner)
+        ├─ :21       → FTP honeypot    (TCP + fixed listing)
         ├─ :23       → Telnet          (TCP + AI, Cisco IOS style)
         ├─ :25       → SMTP            (TCP + AI)
         ├─ :3306     → MySQL           (TCP + protocol-accurate handshake)
@@ -168,11 +186,12 @@ Internet attackers
         ├─ :9418     → Git             (TCP + infinite-refs tarpit)
         ├─ :5900     → VNC             (TCP + RFB handshake)
         ├─ :3389     → RDP             (TCP + RDP handshake)
-        ├─ :1433     → MSSQL           (TCP + TDS prelogin/login)
-        ├─ :161      → SNMP            (UDP + fake agent responses)
-        ├─ :8080     → HTTP Proxy      (TCP + fake Squid proxy)
+        ├─ :8000     → MCP             (decoy server for AI assistants)
+        ├─ :1433     → MSSQL*          (TCP + TDS prelogin/login)
+        ├─ :161      → SNMP*           (UDP + fake agent responses)
+        ├─ :8080     → HTTP Proxy*     (TCP + fake Squid proxy)
         │
-        ├─ Passive Log Monitors:
+        ├─ Passive Log Monitors*:
         ├─ Samba Log → samba.js (extracts user/IP/machine/share/op/file)
         └─ Syslog    → portscan.js (extracts iptables PORTSCAN events)
                 │
@@ -180,8 +199,10 @@ Internet attackers
         AI Engine (Ollama / OpenAI-compatible)
                 │
                 ├─ Deceptive response → attacker
-                ├─ Reporter → AbuseIPDB, OTX, DShield, Blocklist.de, VT
-                └─ Telegram → real-time alert 📲
+                ├─ Reporter → AbuseIPDB, OTX, DShield, Blocklist.de (IPs), VirusTotal (samples)
+                └─ Telegram → one alert per IP and day 📲
+
+* off by default
 ```
 
 ### Project Structure
@@ -197,18 +218,21 @@ honey-ai/
 ├── core/
 │   ├── config.js           # Config loader (YAML + env vars)
 │   ├── logger.js           # Unified logger (console + JSONL, CRLF-safe)
-│   ├── reporter.js         # Threat intel reporting (5 platforms)
+│   ├── reporter.js         # Threat intel reporting (4 IP platforms + VirusTotal samples)
 │   ├── traps.js            # Web maze, GZIP bombs, canary downloads
-│   ├── backfire.js         # Reverse scanning of attacker IPs
+│   ├── backfire.js         # Reverse scanning of attacker IPs (off by default)
 │   ├── downloader.js       # Malware sample collector (SSRF-protected)
-│   ├── fileReader.js       # HoneyFS virtual filesystem reader
+│   ├── fileReader.js       # Reads the last lines of large log files
+│   ├── shodan.js           # Passive attacker lookup (Shodan InternetDB)
+│   ├── limits.js           # Per-IP connection and event limits
+│   ├── hostProfile.js      # Shared fake identity (hostname, kernel, uptime)
 │   ├── utils.js            # Security primitives (normalizeIP, safeRegexMatch)
 │   └── jitter.js           # Timing randomizer for realistic delays
 ├── protocols/
 │   ├── http.js             # HTTP honeypot (replaces Galah)
 │   ├── ssh.js              # SSH honeypot + tarpit (replaces Cowrie + Endlessh)
 │   ├── tcp.js              # FTP, Telnet, SMTP, MySQL, Redis, Git, VNC, RDP
-│   ├── httpproxy.js        # HTTP/HTTPS proxy honeypot (fake Squid)
+│   ├── httpproxy.js        # HTTP proxy honeypot (fake Squid)
 │   ├── mssql.js            # MSSQL TDS protocol honeypot
 │   ├── snmp.js             # SNMP v1/v2c UDP agent honeypot
 │   ├── mcp.js              # MCP decoy server (traps AI assistants)
@@ -228,11 +252,12 @@ honey-ai/
 │   ├── api/                # Serverless endpoints (Vercel)
 │   └── scripts/            # Auto-publishing pipeline
 │       ├── honeypot-publish.sh   # Collects daily stats → Markdown report
-│       ├── honeypot-blog-ai.sh   # AI analysis via local LLM (Ollama)
+│       ├── honeypot-blog-ai.sh   # AI analysis post (Claude API, Ollama as fallback)
 │       ├── honeypot-report.sh    # Summary → Telegram notification
-│       └── honeypot-graduate.sh  # IP graduation to permanent blocklist
+│       └── honeypot-graduate.sh  # Long-term ban for repeat offenders
 ├── scripts/
-│   └── self-test.js        # Regression test suite (160 tests)
+│   └── self-test.js        # Anti-fingerprint checks against a running instance
+├── tests/                  # Unit tests (node --test)
 ├── dashboard/
 │   └── index.html          # Built-in management dashboard
 └── test-qa.js              # QA test suite
@@ -300,30 +325,31 @@ TELEGRAM_TOKEN=your_bot_token
 TELEGRAM_CHAT=your_chat_id
 ```
 
+A reporting platform turns itself on when its key is set. Telegram also needs `notifications.telegram.enabled: true` in `config.yaml`.
+
 ---
 
 ## 📊 Management Dashboard
 
-<img src="docs/dashboard.png" alt="HoneyAI Management Dashboard" width="700">
-
-HoneyAI includes a built-in, local-only web dashboard to monitor attacks, live connection sockets, system resource usage (CPU/Memory), and logs in real-time.
+HoneyAI includes a built-in, local-only web dashboard to monitor attacks, live connection sockets, system resource usage (CPU/Memory), and logs in real-time (screenshot at the top of this page).
 
 ### How to Access
 
-1. Open your browser and navigate to: **`http://127.0.0.1:9999/`**
-   *(Note: The management server binds to localhost only for security. If running on a remote VPS, use SSH port forwarding: `ssh -L 9999:127.0.0.1:9999 user@your-vps`)*
-2. Unlock the panel using your **Management API Key**.
+1. Set your own **management API key** in `.env` and restart HoneyAI. Without it, a random key is generated on every start and is never printed:
+   ```env
+   HONEYAI_MGMT_KEY=your_long_random_key
+   ```
+2. Open **`http://127.0.0.1:9999/?key=your_long_random_key`**. The key is stored in a cookie and removed from the address bar. Without a valid key the server answers 401.
 
-### Getting / Setting your API Key
+The management server listens on localhost only. On a remote machine, use SSH port forwarding: `ssh -L 9999:127.0.0.1:9999 user@your-server`.
 
-- **Auto-generated key:** By default, HoneyAI generates a secure random API key at startup and prints it to the console:
-  ```
-  Management API on :9999 (localhost only, key: 3a2c5f10...)
-  ```
-- **Persistent key:** To set a fixed API key that doesn't change on restart, create or edit the `.env` file in the root directory and add:
-  ```env
-  HONEYAI_MGMT_KEY=your_secure_persistent_key
-  ```
+Scripts can send the key in the `X-API-Key` header. Only `/health` works without one.
+
+**Docker:** port 9999 is not published and listens on the container's own localhost, so the dashboard is not reachable from the host browser. Query the API from inside the container:
+
+```bash
+docker exec honeyai wget -qO- --header "X-API-Key: your_long_random_key" http://127.0.0.1:9999/stats
+```
 
 ---
 
@@ -333,27 +359,40 @@ HoneyAI includes a built-in, local-only web dashboard to monitor attacks, live c
 # 1. Create a dedicated user (never run as root!)
 sudo useradd -r -s /usr/sbin/nologin honeyai
 
-# 2. Clone to /opt
-sudo git clone https://github.com/martidu4/honey-ai.git /opt/honey-ai
-cd /opt/honey-ai && sudo -u honeyai pnpm install
+# 2. Clone to /opt and install
+sudo install -d -o "$USER" /opt/honey-ai
+git clone https://github.com/martidu4/honey-ai.git /opt/honey-ai
+cd /opt/honey-ai
+pnpm install
 
 # 3. Configure
-sudo -u honeyai pnpm run setup
+pnpm run setup
 
-# 4. Install and start service
+# 4. Log folder and SSH host keys (the service can only write to logs/)
+mkdir -p logs
+ssh-keygen -q -t rsa -b 2048 -N '' -C '' -f .host_key
+ssh-keygen -q -t ed25519 -N '' -C '' -f .host_key_ed25519
+ssh-keygen -q -t ecdsa -b 256 -N '' -C '' -f .host_key_ecdsa
+chmod 600 .env
+sudo chown -R honeyai:honeyai logs .env config.yaml .host_key*
+
+# 5. Install and start the service
 sudo cp honey-ai.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now honey-ai
 
-# 5. Follow logs
+# 6. Follow logs
 sudo journalctl -u honey-ai -f
 ```
 
 ### Port Forwarding (run without root)
 
-HoneyAI runs on high ports by default. Use `iptables` to redirect standard ports:
+HoneyAI runs on high ports by default. Use `iptables` to redirect standard ports. Move your real SSH server off port 22 before adding the first rule:
 
 ```bash
+# Redirect :80 → :8081 (HTTP honeypot)
+sudo iptables -t nat -A PREROUTING -p tcp --dport 80 -j REDIRECT --to-port 8081
+
 # Redirect :22 → :2222 (SSH honeypot)
 sudo iptables -t nat -A PREROUTING -p tcp --dport 22 -j REDIRECT --to-port 2222
 
@@ -395,7 +434,7 @@ HoneyAI includes built-in CPU protection for high-traffic deployments:
 - **Per-IP session budget** — First 5 unknown commands per attacker use AI, then static fallback. The attacker gets engaged with realistic AI responses initially, but prolonged bot sessions don't burn CPU infinitely.
 - **Concurrency gate** — Only 1 LLM inference runs at a time (configurable in `engine.js`).
 - **Scanner path filter** — 40+ common scanner paths (phpinfo, Yii2 debug, Symfony profiler, etc.) return static responses without touching the LLM.
-- **Fast model unload** — `keep_alive` defaults to 2h (configurable with `ai.keep_alive`), so the model stays loaded between attacker requests instead of paying a reload on each one. Set it to a few seconds on very small machines to free memory quickly.
+- **Model kept loaded** — `keep_alive` defaults to 2h (configurable with `ai.keep_alive`), so the model stays loaded between attacker requests instead of paying a reload on each one. Set it to a few seconds on very small machines to free memory quickly.
 
 ---
 
@@ -417,11 +456,12 @@ Sign up for free tiers:
 ## Running Tests
 
 ```bash
-# Run full test suite (160 tests — all offline, no Ollama needed)
-node test-qa.js
+# Run the full test suite: test-qa.js + tests/ (offline, no Ollama needed)
+pnpm test
 
-# Run security regression suite
-node scripts/self-test.js
+# Anti-fingerprint checks against a running instance
+# (defaults: 127.0.0.1, SSH 2222, HTTP 8081)
+node scripts/self-test.js [host] [ssh-port] [http-port]
 
 # Run stress test against a running instance
 HONEYAI_HOST=127.0.0.1 node test-stress.js
@@ -440,7 +480,7 @@ The Docker deployment includes aggressive isolation:
 - `cap_drop: ALL` — zero Linux capabilities
 - `pids_limit: 256` — prevent fork bombs
 - `mem_limit: 512m` + `cpus: 1.0` — resource caps
-- Separate `ai_backend` network (internal, no internet) for LLM traffic
+- HoneyAI talks to Ollama over `ai_backend`, an internal network with no internet access. Ollama has a second network to download models and publishes no ports
 - `public_honeypot` network with static IP for firewall rules
 
 ### Systemd (bare metal)
@@ -461,7 +501,7 @@ The `honey-ai.service` file includes aggressive sandboxing:
 - **Management API** binds to `127.0.0.1` only — never expose it externally
 - `config.yaml` and `.env` are gitignored — double-check before any commit
 - Prompt injection defense: attacker input wrapped in `[ATTACKER_PAYLOAD_START/END]` + XML tags — attempts are logged to `events.json` as `prompt_injection_blocked` events
-- Identity leak defense: 39+ regex patterns in **8 languages** detect when the AI almost reveals it's a honeypot — blocked responses are logged as `identity_leak_blocked` events
+- Identity leak defense: 62 regex patterns in **21 languages** detect when the AI almost reveals it's a honeypot — blocked responses are logged as `identity_leak_blocked` events
 - Output sanitization: strips `<think>` tags, markdown fences, and AI meta-markers
 - All protocol handlers sanitize server banners — no real hostnames or software versions leak
 - Canary files contain realistic credentials — no `CHANGE_ME` placeholders or honeypot markers
@@ -478,32 +518,30 @@ The blog source code is **included in this repo** under `blog/` — fork it, dep
 
 #### How the Pipeline Works
 
-Every night, 4 scripts run in sequence via cron:
+Four independent scripts, run by cron (example schedule in [blog/README.md](blog/README.md)):
 
 ```bash
-# 1. Collect the day's attack data from all protocols
+# Daily: turn the previous UTC day's events into a Markdown report and publish it
 blog/scripts/honeypot-publish.sh
 
-# 2. Analyze with local LLM and generate blog post
+# Daily, after publish: write an analysis post (Claude API, Ollama as fallback)
 blog/scripts/honeypot-blog-ai.sh
 
-# 3. Send summary to Telegram
+# Daily: send a summary of the last 24 hours to Telegram
 blog/scripts/honeypot-report.sh
 
-# 4. Graduate repeat offenders to permanent blocklist
+# Hourly: long-term ban (CrowdSec + ipset) for repeat offenders
 blog/scripts/honeypot-graduate.sh
 ```
 
-Each daily report includes:
-- 🌍 Geographic origin analysis (GeoIP)
-- 🔑 SSH brute-force password trends
-- 🕵️ Post-exploitation behavior (real attacker TTY sessions)
-- 🦠 Captured malware samples (linked to VirusTotal)
-- 🪤 Canary token triggers (fake AWS keys used by attackers)
-- 📊 Community defense stats (IPs reported to AbuseIPDB, OTX, DShield, Blocklist.de)
-- 🤖 MCP agent trap activity (compromised AI assistants probing decoy tools)
-- 🔍 Port scan intelligence and protocol-level traffic breakdown
-- 🛡️ AI defense stats (prompt injection blocks, identity leak prevention)
+Each daily report covers:
+- 🔑 SSH activity: attempts, commands, and passwords that match a list of common ones
+- 🌐 Most requested HTTP paths and user agents
+- 🪤 Canary token triggers
+- 🤖 MCP decoy activity (AI assistants probing fake tools)
+- 🗃️ MSSQL, SNMP and port-scan activity
+- 📊 Events per protocol, Suricata alerts and number of reports sent to AbuseIPDB
+- 🛡️ AI defense stats (prompt injection and identity leak blocks)
 
 #### Deploy Your Own Blog
 

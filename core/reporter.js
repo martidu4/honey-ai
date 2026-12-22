@@ -297,7 +297,7 @@ const PROTO_ATTACK = {
     ssh:       'T1110 Brute Force',
     http:      'T1190 Exploit Public App',
     ftp:       'T1078 Valid Accounts',
-    telnet:    'T1021.007 Remote Service',
+    telnet:    'T1021 Remote Services',
     smtp:      'T1071.003 Mail Protocol',
     mssql:     'T1190 Exploit DB',
     mysql:     'T1190 Exploit DB',

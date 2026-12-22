@@ -5,7 +5,7 @@
     "main": "server.js",
     "packageManager": "pnpm@10.33.0",
     "scripts": {
-        "preinstall": "npx only-allow pnpm",
+        "preinstall": "node -e \"if(!/^pnpm/.test(process.env.npm_config_user_agent)){console.error('Use pnpm: https://pnpm.io/installation');process.exit(1)}\"",
         "start": "node server.js",
         "dev": "node --watch server.js",
         "setup": "node setup.js",

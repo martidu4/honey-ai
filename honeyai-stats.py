@@ -77,6 +77,7 @@ def load_events(events_path):
                 events.append(e)
     return events
 
+# common-passwords.txt: SecLists 10k-most-common (MIT, github.com/danielmiessler/SecLists) plus typical bot variants.
 # The log keeps sha256(password)[:16]; common-passwords.txt turns the known ones back
 def load_password_dictionary():
     words = ['']

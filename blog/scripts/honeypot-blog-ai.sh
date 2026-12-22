@@ -2,7 +2,7 @@
 # =============================================================================
 # honeypot-blog-ai.sh — Generates AI threat analysis blog post
 # Runs AFTER honeypot-publish.sh (which generates the data report .md)
-# Uses local Ollama model to write the blog post
+# Writes the post with the Claude API (key in .env); falls back to an Ollama model
 # =============================================================================
 set -euo pipefail
 shopt -u patsub_replacement 2>/dev/null || true  # bash 5.2+: keep "&" literal in ${x//a/b}

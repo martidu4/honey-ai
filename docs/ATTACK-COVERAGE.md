@@ -1,58 +1,33 @@
 # MITRE ATT&CK Detection Coverage — HoneyAI
 
-> Last Updated: 2026-07-01
+> Last Updated: 2026-12-22
 > Platform: Linux (Raspberry Pi 5 / Debian)
-> Total Techniques Monitored: 18
+> Technique IDs emitted by the code: 12
 
-## Coverage by Tactic
+HoneyAI tags alerts with **one technique per protocol** (`PROTO_ATTACK` in `core/reporter.js`). It does not classify individual commands. The "Related techniques" column is a reference map: activity you may find in the logs of that protocol, not something the code detects or labels.
 
-| Tactic | Techniques Covered | Gaps | Coverage |
-|--------|--------------------|------|----------|
-| Initial Access | T1190, T1133 | T1195 (Supply Chain) | 66% |
-| Execution | T1059.004 (Unix Shell) | T1059.006 (Python), T1059.001 (PowerShell) | 33% |
-| Persistence | T1053.003 (Cron), T1098.004 (SSH Keys) | T1543 (Systemd Service) | 66% |
-| Credential Access | T1110 (Brute Force) | T1558 (Kerberos), T1552 (Unsecured Creds) | 33% |
-| Discovery | T1082, T1016, T1083 | T1087 (Account Discovery) | 75% |
-| Lateral Movement | — | T1021 (Remote Services) | 0% |
-| Command & Control | T1071, T1573 | T1572 (Tunneling) | 66% |
-| Exfiltration | T1041 (Over C2) | T1048 (Alt Protocol), T1567 (Web Service) | 33% |
+## Protocols → ATT&CK Techniques
 
-## Detailed Technique Mapping
+| Protocol | Public port | Technique in alerts | Related techniques | What is captured |
+|----------|------|----------------------|-----------------|-----------------|
+| SSH | 22 | T1110 (Brute Force) | T1059.004 (Unix Shell), T1105 (Ingress Tool Transfer) | Credentials + shell commands |
+| HTTP | 80 | T1190 (Exploit Public-Facing Application) | T1595 (Active Scanning) | Requests + path analysis |
+| FTP | 21 | T1078 (Valid Accounts) | T1110 (Brute Force) | Credentials + commands |
+| Telnet | 23 | T1021 (Remote Services) | T1110 (Brute Force), T1059 (Command Interpreter) | Credentials + commands |
+| SMTP | 25 | T1071.003 (Mail Protocols) | T1566 (Phishing) | HELO/MAIL FROM/RCPT TO + start of the body |
+| MSSQL | 1433 | T1190 | T1110 (Brute Force) | TDS LOGIN7 credentials |
+| MySQL | 3306 | T1190 | T1110 (Brute Force) | Username + queries |
+| Redis | 6379 | T1190 | — | Commands |
+| MCP | 8000 | T1190 | — | Tool calls |
+| SMB/Samba | 445 | T1021.002 (SMB/Windows Admin Shares) | — | Share access + file operations |
+| SNMP | 161 | T1046 (Network Service Discovery) | T1082 (System Information Discovery) | Community string + OIDs |
+| Port scan | — | T1046 | T1595 (Active Scanning) | iptables log lines |
+| HTTP Proxy | 8080 | T1090 (Proxy) | — | Requested destination |
+| VNC | 5900 | T1021.005 (VNC) | — | Connection |
+| RDP | 3389 | T1021.001 (Remote Desktop Protocol) | — | Connection + `mstshash` username |
+| Git | 9418 | T1213 (Data from Information Repositories) | — | Clone requests (a push is rejected and leaves no event) |
 
-### Protocols → ATT&CK Techniques
-
-| Protocol | Port | ATT&CK Technique(s) | Detection Method |
-|----------|------|----------------------|-----------------|
-| SSH | 22 | T1110.001 (Password Guessing), T1059.004 (Unix Shell), T1105 (Ingress Tool Transfer) | Auth logging + shell command capture |
-| HTTP | 80/443 | T1190 (Exploit Public App), T1046 (Network Scan) | Request logging + path analysis |
-| FTP | 21 | T1078 (Valid Accounts), T1110 (Brute Force) | Auth logging |
-| Telnet | 23 | T1021.007 (Remote Service), T1059.004 (Unix Shell) | Auth + command capture |
-| SMTP | 25 | T1071.003 (Mail Protocol), T1566.001 (Spearphishing) | HELO/MAIL FROM capture |
-| MSSQL | 1433 | T1190 (Exploit DB), T1110 (Brute Force) | TDS Login7 packet parsing |
-| MySQL | 3306 | T1190 (Exploit DB), T1110 (Brute Force) | Auth capture |
-| Redis | 6379 | T1190 (Exposed Service) | Command capture |
-| SMB/Samba | 445 | T1021.002 (SMB/Windows Admin Shares) | Share access + file ops |
-| SNMP | 161 | T1046 (Network Scan), T1082 (System Info Discovery) | Community string + OID capture |
-| VNC | 5900 | T1021.005 (VNC) | Connection logging |
-| RDP | 3389 | T1021.001 (RDP) | Connection logging |
-| MCP | 3001 | T1190 (Exploit API) | Tool call + SSE capture |
-| HTTP Proxy | 8080 | T1090 (Proxy) | Hijack attempt logging |
-| Portscan | — | T1046 (Network Scan) | iptables log parsing |
-| Git | 9418 | T1213 (Data from Repos) | Push/pull logging |
-
-### SSH Command → ATT&CK Auto-Mapping (engine.js)
-
-| Command Pattern | ATT&CK Technique |
-|----------------|-------------------|
-| `wget/curl http://... \| sh` | T1059.004 + T1105 |
-| `cat /etc/passwd` | T1003.008 |
-| `chmod +x && ./` | T1059.004 |
-| `crontab` | T1053.003 |
-| `ssh-keygen` / `authorized_keys` | T1098.004 |
-| `/dev/tcp/` / `nc -e` | T1071.001 |
-| `uname -a`, `id`, `whoami` | T1082 |
-| `curl ifconfig.me` | T1016 |
-| `/tmp/` binary execution | T1036.005 |
+Any other source falls back to T1595 (Active Scanning), the 12th ID. SNMP and port-scan events are only logged, so they send no alert.
 
 ## Known Gaps (Prioritized)
 
@@ -61,17 +36,17 @@
 | 🔴 HIGH | T1021 Lateral Movement | No session relay between honeypot nodes | Future: SSH relay capture |
 | 🟡 MEDIUM | T1572 Tunneling | DNS/ICMP tunnels not captured | Future: DNS honeypot |
 | 🟡 MEDIUM | T1048 Alt Protocol Exfil | No UDP/ICMP exfil detection | Monitor with Suricata |
-| 🟡 MEDIUM | T1059.006 Python Exec | Python commands in shell not classified | Add pattern to engine.js |
+| 🟡 MEDIUM | T1059 Command execution | Shell commands are logged but not mapped to techniques | Future: command classification |
 | ⚪ LOW | T1195 Supply Chain | Out of scope for honeypot | N/A |
 | ⚪ LOW | T1558 Kerberos | No Kerberos emulation | N/A |
 
 ## Alert Integration
 
-Alerts are enriched with ATT&CK technique IDs in:
-- **Telegram alerts**: `🎯 T1110 Brute Force` line in every alert
-- **AbuseIPDB reports**: Category mapping (22=SSH, 21=Web App, etc.)
+Where the classification shows up:
+- **Telegram alerts**: a `🎯 T1110 Brute Force` line, by protocol. This is the only place with ATT&CK IDs
+- **AbuseIPDB reports**: AbuseIPDB categories by protocol (22=SSH, 21=Web App, etc.)
 - **OTX pulses**: Protocol-routed to SSH/Web/DB/Network pulses
-- **events.json**: `attack_type` field per event
+- **events.json**: `attack_type` field in trap and classified events (own labels such as `sqli` or `probe`, not ATT&CK IDs)
 
 ## Severity Classification
 
@@ -81,3 +56,5 @@ Alerts are enriched with ATT&CK technique IDs in:
 | SEV2 | 🟠 | HIGH | Successful auth, exploit attempt, active shell |
 | SEV3 | 🟡 | MEDIUM | Brute force, credential stuffing, recon on auth protocols |
 | SEV4 | ⚪ | LOW | Passive scan, bot probe, single request |
+
+Alerts currently use only SEV3 (SSH, FTP, Telnet, MSSQL, MySQL, RDP, VNC, Samba) and SEV4 (the rest). SEV1 and SEV2 are defined in `classifySeverity()`, but no protocol passes the details that would trigger them yet.

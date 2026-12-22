@@ -28,7 +28,7 @@ protocols:
     # is sent on purpose, a real OpenSSH does not send one and it would give the honeypot away.
     ident: "OpenSSH_9.2p1 Debian-2+deb12u3"
     fake_hostname: "prod-server-01"
-    tarpit: false              # Set true to switch to infinite-banner tarpit mode
+    tarpit: false              # Set true to also open slow-banner tarpit listeners on tarpit_ports
     tarpit_ports: [222, 2200, 8022]
 
   ftp:
@@ -115,8 +115,11 @@ reporting:
   otx:
     enabled: false
     api_key: ""                # Set via setup or .env OTX_KEY
-    ssh_pulse_id: ""
-    http_pulse_id: ""
+    # An event whose pulse ID is empty is not sent to OTX.
+    ssh_pulse_id: ""           # ssh, telnet
+    web_pulse_id: ""           # http, mcp, httpproxy
+    db_pulse_id: ""            # mysql, mssql, redis
+    network_pulse_id: ""       # ftp, smtp, git, vnc, rdp, samba
 
   dshield:
     enabled: false

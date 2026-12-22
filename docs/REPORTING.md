@@ -1,6 +1,10 @@
 # Threat Intelligence Reporting
 
-HoneyAI reports attacker IPs to 4 threat intelligence platforms automatically. Reports are deduplicated, rate-limited, and never expose internal IPs.
+HoneyAI can report attacker IPs to 4 threat intelligence platforms automatically. Each platform is off until you add its API key. Reports are deduplicated, rate-limited, and never expose internal IPs.
+
+Two protocols are never sent to third parties: **SNMP and port scans**. They have no handshake, so the source IP can be spoofed. They are only logged.
+
+The comment sent with each report is a fixed text per protocol. What the attacker typed never leaves your logs.
 
 ## Architecture
 
@@ -9,7 +13,9 @@ Attack detected
     │
     ▼
 ┌──────────────────┐
-│ shouldReport(ip) │
+│ report(ip)       │
+│  • SNMP or port  │ → YES → SKIP (source IP can be spoofed)
+│    scan?         │
 │  • Is reporting  │
 │    enabled?      │
 │  • Is IP private?│ → YES → SKIP (never report internal IPs)
@@ -27,7 +33,7 @@ Attack detected
 └──────────────────┘
        │
        ▼
-  Telegram alert (fire-and-forget)
+  Telegram alert, if enabled (fire-and-forget)
 ```
 
 ## Platforms
@@ -45,21 +51,29 @@ Attack detected
 | Telnet | 23 (Telnet), 18 (Brute-Force) |
 | MySQL/MSSQL | 15 (Hacking), 18 (Brute-Force) |
 | SMTP | 11 (SMTP), 18 (Brute-Force) |
-| Redis/Git/VNC/RDP/SNMP | 15 (Hacking), 14 (Port Scan) |
+| Redis/Git/VNC/RDP/Samba/MCP | 15 (Hacking), 14 (Port Scan) |
 | HTTP Proxy | 21 (Web App Attack), 14 (Port Scan) |
-| Port Scan | 14 (Port Scan) |
 
 ### AlienVault OTX
 
 **Endpoint:** `PATCH https://otx.alienvault.com/api/v1/pulses/{pulse_id}`
 
-Adds attacker IPs as IPv4 indicators to existing OTX pulses. Supports separate pulse IDs for SSH and HTTP attacks via config.
+Adds attacker IPs as IPv4 indicators to existing OTX pulses. Each protocol goes to one of 4 pulses:
+
+| Setting in `config.yaml` | Environment variable | Protocols |
+|---|---|---|
+| `ssh_pulse_id` | `OTX_SSH_PULSE_ID` | SSH, Telnet |
+| `web_pulse_id` | `OTX_WEB_PULSE_ID` | HTTP, MCP, HTTP Proxy |
+| `db_pulse_id` | `OTX_DB_PULSE_ID` | MySQL, MSSQL, Redis |
+| `network_pulse_id` | `OTX_NETWORK_PULSE_ID` | FTP, SMTP, Git, VNC, RDP, Samba |
+
+If the pulse ID of a protocol is empty, its events are not sent to OTX.
 
 ### SANS DShield
 
 **Endpoint:** `POST https://secure.dshield.org/api/submitlogs`
 
-Submits SSH/Telnet connection logs in DShield tab-separated format:
+Submits one line per reported IP, for every protocol except SNMP and port scans, in DShield tab-separated format:
 ```
 date  time  tz  src_ip  count  dst_ip  port  proto
 ```
@@ -85,6 +99,8 @@ Used only for captured malware samples (from SSH/HTTP uploads). Not called on ev
 - `172.16.0.0/12`
 - `192.168.0.0/16`
 - `127.0.0.0/8`
+- `169.254.0.0/16`
+- `0.0.0.0/8`
 - `::1`, `fe80::`
 
 ### IP Cooldown
@@ -100,20 +116,31 @@ All 4 platforms run via `Promise.allSettled()` — if AbuseIPDB is down, OTX/DSh
 
 ## Telegram Notifications
 
-Every reported attack sends a real-time Telegram alert:
+Each reported IP sends one Telegram alert, about 60 seconds after its first event. The IP cooldown applies here too, so the same IP does not alert again for 24 hours. With `reporting.enabled: false` there are no alerts.
 
 ```
-🍯 HoneyAI Attack
-`1.2.3.4` → SSH port 2222
+🟡 HoneyAI Alert [MEDIUM]
+`1.2.3.4` → SSH port 22
+🎯 T1110 Brute Force
+📊 Confidence: MEDIUM
 ```
 
-Configured via `.env`:
+Set the token and the chat in `.env`:
 ```
-TELEGRAM_BOT_TOKEN=...
-TELEGRAM_CHAT_ID=...
+TELEGRAM_TOKEN=...
+TELEGRAM_CHAT=...
+```
+
+and turn it on in `config.yaml`:
+```yaml
+notifications:
+  telegram:
+    enabled: true
 ```
 
 ## Configuration
+
+Put the keys in `.env` (`ABUSEIPDB_KEY`, `OTX_KEY`, `DSHIELD_KEY`, `BLOCKLIST_KEY`, `VT_KEY`): a key in the environment also turns its platform on. `config.yaml` does not expand `${VARIABLES}`.
 
 In `config.yaml`:
 ```yaml
@@ -122,21 +149,23 @@ reporting:
   cooldown_minutes: 1440
   abuseipdb:
     enabled: true
-    api_key: ${ABUSEIPDB_API_KEY}
+    api_key: ""            # or ABUSEIPDB_KEY in .env
   otx:
     enabled: true
-    api_key: ${OTX_API_KEY}
+    api_key: ""            # or OTX_KEY in .env
     ssh_pulse_id: "..."
-    http_pulse_id: "..."
+    web_pulse_id: "..."
+    db_pulse_id: "..."
+    network_pulse_id: "..."
   dshield:
     enabled: true
-    api_key: ${DSHIELD_API_KEY}
+    api_key: ""            # or DSHIELD_KEY in .env
   blocklist_de:
     enabled: true
-    api_key: ${BLOCKLIST_DE_API_KEY}
+    api_key: ""            # or BLOCKLIST_KEY in .env
   virustotal:
     enabled: true
-    api_key: ${VIRUSTOTAL_API_KEY}
+    api_key: ""            # or VT_KEY in .env
 ```
 
 ## AI Defense Event Logging
@@ -158,7 +187,7 @@ When an attacker's input matches injection patterns (attempts to override system
 
 ### Identity Leak Blocked
 
-When the AI's generated response accidentally contains honeypot-revealing keywords (matched against 39+ patterns in 8 languages), the response is replaced with a safe fallback and the event is logged:
+When the AI's generated response accidentally contains honeypot-revealing keywords (matched against 62 patterns in 21 languages), the response is replaced with a safe fallback and the event is logged:
 
 ```json
 {
@@ -193,8 +222,10 @@ HoneyAI now includes a built-in Shodan intelligence module (`core/shodan.js`) th
 Every time an attack is reported via Telegram, the attacker's IP is automatically queried against Shodan InternetDB:
 
 ```
-🍯 HoneyAI Attack
-`45.33.32.156` → SSH port 2222
+🟡 HoneyAI Alert [MEDIUM]
+`45.33.32.156` → SSH port 22
+🎯 T1110 Brute Force
+📊 Confidence: HIGH
 Ports: 22, 80, 123, 31337
 ⚠️ CVEs: CVE-2025-58098, CVE-2021-44224, CVE-2024-40898
 Host: scanme.nmap.org
@@ -210,7 +241,7 @@ Data returned per IP:
 
 #### 2. Self-Scan (`selfScan`)
 
-Weekly cron checks what Shodan sees about your own public IP:
+Checks what Shodan sees about your own public IP. Nothing in the repository schedules it: call `shodanSelfScan()` from `core/reporter.js` in your own script or cron job.
 - Detects unexpected exposed ports
 - Alerts on CVEs associated with your services
 - Sends Telegram alert only if problems found

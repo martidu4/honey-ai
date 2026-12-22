@@ -9,11 +9,11 @@ import { clientIp, isReportableIp, requestSite } from './_lib/client-ip.js';
 //
 // Flujo: Scanner → honey-ai.dev/wp-login.php
 //        → vercel.json catch-all → /api/galah-proxy
-//        → Pi 5 localhost:8080 (Galah LLM)
+//        → Pi 5 localhost:8081 (Galah LLM)
 //        → HTML fake → devuelve al scanner
 //        → Loggea en event_log.json del Pi 5
 
-const GALAH_URL = process.env.GALAH_URL || 'http://localhost:8080';
+const GALAH_URL = process.env.GALAH_URL || 'http://localhost:8081';
 
 // Paths del blog legítimo — no proxear a Galah (son páginas reales)
 const BLOG_PREFIXES = ['/reports', '/about', '/assets', '/favicon', '/_astro', '/api/', '/blog', '/rss.xml', '/stats', '/comedy', '/subscribe', '/admin', '/login', '/wp-admin', '/phpmyadmin', '/cpanel', '/og-default', '/robots.txt', '/sitemap'];

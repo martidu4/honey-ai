@@ -12,6 +12,7 @@ services:
       - ollama_data:/root/.ollama
     networks:
       - ai_backend
+      - ollama_egress   # the server itself downloads the models; no port is published
     # GPU support (uncomment for NVIDIA):
     # deploy:
     #   resources:
@@ -130,19 +131,15 @@ services:
     volumes:
       - ./config.yaml:/app/config.yaml:ro
       - ./honeyfs:/app/honeyfs:ro
-      # SSH host key. Sin este mount el contenedor (read_only) no puede
-      # escribirla, cae al catch de protocols/ssh.js y genera una EFIMERA en
-      # cada arranque: una clave de host que rota delata el honeypot.
-      # El fichero NO va en git (.gitignore + .dockerignore); si no existe,
-      # generalo antes de levantar:
-      #   node -e "const c=require('crypto'),f=require('fs');f.writeFileSync('.host_key',c.generateKeyPairSync('rsa',{modulusLength:2048,publicKeyEncoding:{type:'spki',format:'pem'},privateKeyEncoding:{type:'pkcs1',format:'pem'}}).privateKey,{mode:0o600})"
+      # SSH host keys (an OpenSSH server offers all three). The container is read_only and
+      # cannot write them, so they must exist BEFORE `docker compose up`: Docker creates a
+      # directory for a missing bind-mount source, and the app then falls back to a key that
+      # changes on every start, which gives the honeypot away. Not in git. Generate them once,
+      # readable by the container user (UID 1000, or HONEYAI_UID):
+      #   ssh-keygen -q -t rsa -b 2048 -N '' -C '' -f .host_key
+      #   ssh-keygen -q -t ed25519 -N '' -C '' -f .host_key_ed25519
+      #   ssh-keygen -q -t ecdsa -b 256 -N '' -C '' -f .host_key_ecdsa
       - ./.host_key:/app/.host_key:ro
-      # ed25519 and ECDSA host keys (an OpenSSH server offers all three). Same rules as
-      # .host_key: not in git, and they must exist BEFORE `docker compose up` (Docker
-      # creates a directory for a missing bind-mount source; the app then falls back
-      # to an ephemeral key and logs a warning). Generate them once:
-      #   ssh-keygen -q -t ed25519 -N '' -f .host_key_ed25519
-      #   openssl ecparam -name prime256v1 -genkey -noout -out .host_key_ecdsa
       - ./.host_key_ed25519:/app/.host_key_ed25519:ro
       - ./.host_key_ecdsa:/app/.host_key_ecdsa:ro
       - ./logs:/app/logs
@@ -163,6 +160,9 @@ networks:
     ipam:
       config:
         - subnet: 172.30.50.0/24
+  # Outbound access for the Ollama server only. honeyai is not attached to it.
+  ollama_egress:
+    driver: bridge
   ai_backend:
     driver: bridge
     internal: true

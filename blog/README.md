@@ -83,8 +83,8 @@ Set these environment variables in Vercel Dashboard → Settings → Environment
 TELEGRAM_TOKEN=your_bot_token
 TELEGRAM_CHAT_ID=your_chat_id
 
-# Optional — HoneyAI HTTP honeypot that answers the catch-all (default http://localhost:8080)
-GALAH_URL=http://your-honeyai-host:8080
+# Optional — HoneyAI HTTP honeypot that answers the catch-all (default http://localhost:8081)
+GALAH_URL=http://your-honeyai-host:8081
 
 # Required for /api/canary-webhook (requests without it get 403).
 # In canarytokens.org set the webhook URL to https://<blog>/api/canary-webhook?token=<same value>
@@ -134,7 +134,7 @@ honey-ai.dev {
         not file
         not path /blog/* /reports/* /stats /rss.xml /favicon.* /og-*
     }
-    reverse_proxy @notfound localhost:8080
+    reverse_proxy @notfound localhost:8081
 
     # Serve canary files directly
     handle /.env {
@@ -198,7 +198,7 @@ server {
         try_files $uri $uri/ @honeypot;
     }
     location @honeypot {
-        proxy_pass http://127.0.0.1:8080;
+        proxy_pass http://127.0.0.1:8081;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
     }
@@ -215,21 +215,21 @@ Four scripts automate the daily report lifecycle:
 ┌─────────────────────────────────────────────────────────┐
 │  Cron Schedule (on honeypot server):                    │
 │                                                         │
-│  55 23 * * *  honeypot-publish.sh     # Collect stats   │
-│  10  0 * * *  honeypot-blog-ai.sh     # AI analysis     │
-│  15  0 * * *  honeypot-report.sh      # Telegram summary│
-│   0  * * * *  honeypot-graduate.sh    # IP graduation   │
+│  10  3 * * *  honeypot-publish.sh     # Collect stats   │
+│  30  3 * * *  honeypot-blog-ai.sh     # AI analysis     │
+│   0 22 * * *  honeypot-report.sh      # Telegram summary│
+│  15  * * * *  honeypot-graduate.sh    # IP graduation   │
 └─────────────────────────────────────────────────────────┘
 ```
 
 ### scripts/honeypot-publish.sh
-Collects the day's attack data from HoneyAI logs (events.json), Suricata alerts, and community report stats. Generates a Markdown report in `src/content/reports/YYYY-MM-DD.md` with frontmatter stats.
+Collects the attack data of the previous UTC day (already closed, so run it after 00:00 UTC) from HoneyAI logs (events.json), Suricata alerts, and community report stats. Generates a Markdown report in `src/content/reports/YYYY-MM-DD.md` with frontmatter stats.
 
 ### scripts/honeypot-blog-ai.sh
 Takes the stats report and sends it to Claude (`ANTHROPIC_API_KEY`), or to Ollama if that fails, to write the blog post in `src/content/blog/YYYY-MM-DD.md`. HTML in the model output is neutralised outside code blocks before writing, and the site renders raw HTML in Markdown as text anyway. Then deploys to Vercel. `DRY=1` writes the post without cleaning up or deploying.
 
 ### scripts/honeypot-report.sh
-Sends a daily summary to Telegram with key metrics: total attacks, unique IPs, top protocols, top passwords, and notable events (all attacker values HTML-escaped). `NOTG=1` prints the messages instead of sending them. With `CROWDSEC_CTI_KEY` it adds a CrowdSec CTI lookup of the top 3 IPs (`parse-cti.py`).
+Sends a summary of the last 24 hours to Telegram: total attacks, unique IPs, top protocols, top IPs and attack types, plus an optional AI summary. It never includes passwords or text typed by attackers. `NOTG=1` prints the messages instead of sending them. With `CROWDSEC_CTI_KEY` it adds a CrowdSec CTI lookup of the top 3 IPs (`parse-cti.py`).
 
 ### scripts/suricata-stats.py and scripts/parse-cti.py
 Helpers called by `honeypot-publish.sh` (Suricata alert counts from `eve.json`) and `honeypot-report.sh` (CrowdSec CTI).
@@ -278,6 +278,7 @@ Monitors repeat offenders. When an IP exceeds a threshold of attacks, it gets "g
    CROWDSEC_CTI_KEY=your_key       # Optional, CTI lookup in the report
    OWN_DDNS_HOST=home.example.org  # Optional, your own public IP (resolved each run) stays out of the report and the post
    VERCEL_TOKEN=your_vercel_token  # For auto-deploy
+   BLOG_DIR=/opt/honeyai/blog      # Where the blog lives (the default is another path)
    EOF
    ```
 
@@ -285,10 +286,10 @@ Monitors repeat offenders. When an IP exceeds a threshold of attacks, it gets "g
    ```bash
    crontab -e
    # Add:
-   55 23 * * * /opt/honeyai/scripts/honeypot-publish.sh
-   10  0 * * * /opt/honeyai/scripts/honeypot-blog-ai.sh
-   15  0 * * * /opt/honeyai/scripts/honeypot-report.sh
-    0  * * * * /opt/honeyai/scripts/honeypot-graduate.sh
+   10  3 * * * /opt/honeyai/scripts/honeypot-publish.sh    # previous UTC day
+   30  3 * * * /opt/honeyai/scripts/honeypot-blog-ai.sh    # after publish
+    0 22 * * * /opt/honeyai/scripts/honeypot-report.sh     # last 24 hours
+   15  * * * * /opt/honeyai/scripts/honeypot-graduate.sh
    ```
 
 4. Verify the pipeline:

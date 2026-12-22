@@ -2,12 +2,27 @@
 
 ## Quick Start (Docker)
 
+> **⚠️ Before you start:** the container publishes port **22**. Move your real SSH server to another port first, or you will lose access to it or the container will not start.
+
 ```bash
 git clone https://github.com/martidu4/honey-ai.git
 cd honey-ai
-# Create .env with your API keys (see "Step 2" below for the variables)
+cp config.example.yaml config.yaml
+mkdir -p logs
+
+# SSH host keys. The container is read-only and cannot create them.
+ssh-keygen -q -t rsa -b 2048 -N '' -C '' -f .host_key
+ssh-keygen -q -t ed25519 -N '' -C '' -f .host_key_ed25519
+ssh-keygen -q -t ecdsa -b 256 -N '' -C '' -f .host_key_ecdsa
+
+# The container runs as UID 1000. If your user has another UID:
+#   sudo chown -R 1000:1000 logs .host_key*
+
+# Optional: create .env with your API keys (see "Step 2" below for the variables)
 docker compose up -d
 ```
+
+`docker-compose.yml` also mounts `/var/log/syslog` and `/var/log/samba` from the host for the passive detectors. If your host does not have them, create them or remove those two lines: Docker would otherwise create a directory in their place.
 
 ## Quick Start (Bare Metal)
 
@@ -15,8 +30,8 @@ docker compose up -d
 git clone https://github.com/martidu4/honey-ai.git
 cd honey-ai
 pnpm install
-# Create .env with your API keys (see "Step 2" below for the variables)
-node server.js
+pnpm run setup      # wizard: writes config.yaml and .env
+node server.js      # creates logs/ and the SSH host keys on first start
 ```
 
 > **Note:** Only `pnpm` is used in this project. Do not use `npm`.
@@ -45,35 +60,43 @@ corepack prepare pnpm@latest --activate
 
 # Ollama (LLM inference)
 curl -fsSL https://ollama.com/install.sh | sh
-ollama pull qwen3:1.7b   # or any model you prefer
+ollama pull qwen2.5:1.5b   # must match ai.model in config.yaml
 ```
 
 ### Step 2: Clone and Configure
 
 ```bash
 # Bare metal: the repo goes to /opt/honey-ai (see Step 4 for the systemd service)
-sudo git clone https://github.com/martidu4/honey-ai.git /opt/honey-ai
+sudo install -d -o "$USER" /opt/honey-ai
+git clone https://github.com/martidu4/honey-ai.git /opt/honey-ai
 cd /opt/honey-ai
 pnpm install
-cp config.example.yaml config.yaml
+pnpm run setup      # wizard: writes config.yaml and .env
 ```
 
-Create `.env`:
+The wizard covers the common options. To do it by hand, run `cp config.example.yaml config.yaml` and create `.env`:
 ```bash
-# Required
-OLLAMA_URL=http://localhost:11434
+# Key for the management API and dashboard. Without it, a random key is
+# generated on every start and never printed.
+HONEYAI_MGMT_KEY=your_long_random_key
 
-# Reporting (optional but recommended)
-ABUSEIPDB_API_KEY=your_key_here
-OTX_API_KEY=your_key_here
-DSHIELD_API_KEY=your_key_here
-BLOCKLIST_DE_API_KEY=your_key_here
-VIRUSTOTAL_API_KEY=your_key_here
+# Only if Ollama is not on this machine (default: http://localhost:11434).
+# In Docker leave it out: Compose already points to its own Ollama container.
+# OLLAMA_URL=http://192.0.2.10:11434
 
-# Telegram alerts (optional)
-TELEGRAM_BOT_TOKEN=your_bot_token
-TELEGRAM_CHAT_ID=your_chat_id
+# Reporting (optional). A platform turns itself on when its key is set.
+ABUSEIPDB_KEY=your_key_here
+OTX_KEY=your_key_here
+DSHIELD_KEY=your_key_here
+BLOCKLIST_KEY=your_key_here
+VT_KEY=your_key_here
+
+# Telegram alerts (optional). They also need notifications.telegram.enabled: true in config.yaml
+TELEGRAM_TOKEN=your_bot_token
+TELEGRAM_CHAT=your_chat_id
 ```
+
+OTX also needs the IDs of your pulses, see [REPORTING.md](REPORTING.md#alienvault-otx).
 
 Optional variables (Docker Compose reads them from `.env`):
 
@@ -87,10 +110,12 @@ Optional variables (Docker Compose reads them from `.env`):
 
 ### Step 3: Port Forwarding (iptables)
 
-HoneyAI listens on high ports (non-privileged). To receive traffic on standard ports, use iptables to redirect:
+HoneyAI listens on high ports (non-privileged). To receive traffic on standard ports, use iptables to redirect. Docker does not need this step: Compose publishes the standard ports.
+
+> **⚠️ Move your real SSH server to another port and check that you can log in there before you add the first rule.** From then on, port 22 reaches the honeypot.
 
 ```bash
-# SSH (real SSH on a non-standard port, honeypot SSH on 2222)
+# SSH (real SSH already moved to another port, honeypot SSH on 2222)
 sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 22 -j REDIRECT --to-port 2222
 
 # FTP
@@ -99,8 +124,7 @@ sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 21 -j REDIRECT --to-po
 # HTTP
 sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 80 -j REDIRECT --to-port 8081
 
-# HTTPS (if using Caddy reverse proxy, skip this)
-sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 443 -j REDIRECT --to-port 8081
+# HTTPS: do not redirect 443. Port 8081 speaks plain HTTP; use a reverse proxy (Step 5).
 
 # Telnet
 sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 23 -j REDIRECT --to-port 2323
@@ -130,10 +154,18 @@ sudo netfilter-persistent save
 The repository ships `honey-ai.service` (dedicated `honeyai` user, code in `/opt/honey-ai`, sandboxed filesystem):
 
 ```bash
+# With the repo cloned and configured in /opt/honey-ai (Step 2)
+cd /opt/honey-ai
 sudo useradd -r -s /usr/sbin/nologin honeyai
-sudo git clone https://github.com/martidu4/honey-ai.git /opt/honey-ai
-sudo chown -R honeyai:honeyai /opt/honey-ai
-cd /opt/honey-ai && sudo -u honeyai pnpm install
+
+# Log folder and SSH host keys (the service can only write to logs/)
+mkdir -p logs
+ssh-keygen -q -t rsa -b 2048 -N '' -C '' -f .host_key
+ssh-keygen -q -t ed25519 -N '' -C '' -f .host_key_ed25519
+ssh-keygen -q -t ecdsa -b 256 -N '' -C '' -f .host_key_ecdsa
+chmod 600 .env
+sudo chown -R honeyai:honeyai logs .env config.yaml .host_key*
+
 sudo cp honey-ai.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now honey-ai
@@ -175,10 +207,7 @@ Same steps as Pi5 but:
 
 ## Docker Deployment & Hardening
 
-Run HoneyAI with Docker Compose:
-```bash
-docker compose up -d
-```
+Follow the steps in [Quick Start (Docker)](#quick-start-docker): the config file, the log folder and the SSH host keys must exist before the first `docker compose up -d`.
 
 ### Hardening Details
 The default `docker-compose.yml` implements several security layers:
@@ -186,7 +215,8 @@ The default `docker-compose.yml` implements several security layers:
 - **Dropped Capabilities**: All Linux capabilities are dropped (`cap_drop: [ALL]`), and the container cannot gain new privileges.
 - **Resource Constraints**: Limits set to 256 PIDs, 512MB memory, and 1.0 CPU to prevent Denial of Service (DoS) attacks.
 - **Isolated Networks**: 
-  - `ai_backend`: An internal network with no internet access where `ollama` and `honeyai` communicate securely.
+  - `ai_backend`: An internal network with no internet access where `ollama` and `honeyai` communicate.
+  - `ollama_egress`: Used only by `ollama`, to download models. It publishes no ports.
   - `public_honeypot`: A bridge network (`172.30.50.0/24`) giving HoneyAI the static IP `172.30.50.10`.
 
 ---
@@ -224,7 +254,8 @@ This script:
 ### Health Check
 
 ```bash
-curl http://localhost:8081/health
+curl http://localhost:8081/health   # bare metal
+curl http://localhost/health        # Docker (published on port 80)
 # Returns: OK
 ```
 
@@ -240,17 +271,23 @@ tail -f logs/honeyai.log   # or: sudo journalctl -u honey-ai -f
 
 ### Dashboard
 
-Access the built-in dashboard at `http://localhost:8081/dashboard` (or via your domain if using Caddy).
+Open `http://127.0.0.1:9999/?key=<HONEYAI_MGMT_KEY>` on the machine that runs HoneyAI. Without a valid key it answers 401. On a remote machine, use SSH port forwarding: `ssh -L 9999:127.0.0.1:9999 user@your-server`. Do not publish this port.
+
+In Docker the dashboard is not reachable from the host. Query the API from inside the container:
+
+```bash
+docker exec honeyai wget -qO- --header "X-API-Key: <HONEYAI_MGMT_KEY>" http://127.0.0.1:9999/stats
+```
 
 ---
 
 ## Security Hardening Checklist
 
-- [ ] Move real SSH to a non-standard port (e.g., a random high port)
+- [ ] **First of all:** move real SSH to a non-standard port (e.g., a random high port)
 - [ ] Configure fail2ban for real SSH, exclude honeypot ports
 - [ ] Enable UFW and only allow necessary ports
 - [ ] Disable password auth for real SSH
 - [ ] Run HoneyAI as a non-root user
 - [ ] Keep iptables rules persistent
 - [ ] Set up log rotation for `logs/` directory
-- [ ] Monitor disk space (GZIP bombs generate large files if attacker downloads)
+- [ ] Monitor disk space (`logs/` and the captured samples in `logs/downloads/`)

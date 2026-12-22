@@ -47,7 +47,7 @@ export default async function handler(req, res) {
       await alertTelegram(ip, path, ua, { extra });
 
       // Also fire event to Galah Pi5 for blog stats (event count/paths)
-      const GALAH_URL = process.env.GALAH_URL || 'http://localhost:8080';
+      const GALAH_URL = process.env.GALAH_URL || 'http://localhost:8081';
       const trapPath = `/trap-beacon/${encodeURIComponent(path)}`;
       fetch(`${GALAH_URL}${trapPath}`, {
         method: 'GET',

@@ -6,21 +6,21 @@ HoneyAI simulates 14 network protocols. Each handler speaks the real wire protoc
 
 | Protocol | Listen port (`config.example.yaml`) | Published by `docker-compose.yml` | Transport | Handler | AI? | Static Responses? |
 |----------|------|------|-----------|---------|-----|-------------------|
-| HTTP/HTTPS | 8081 | 80 | TCP | `http.js` (Express) | ✅ | ✅ (.env, wp-config, robots.txt) |
+| HTTP | 8081 | 80 | TCP | `http.js` (Express) | ✅ | ✅ (.env, wp-config, robots.txt) |
 | Model Context Protocol (MCP) | 8000 | 8000 | TCP | `mcp.js` (Express) | ❌ | ✅ (JSON-RPC tools list & call) |
 | SSH | 2222 | 22 and 2222 | TCP | `ssh.js` (ssh2) | ✅ | ✅ (honeyfs file reads) |
 | SSH Tarpit (optional) | 222, 2200, 8022 (`tarpit_ports`) | not published | TCP | `ssh.js` | ❌ | ✅ (infinite banner drip) |
 | FTP | 2121 | 21 | TCP | `tcp.js` | ✅ | ✅ (USER/PASS/LIST/QUIT) |
 | Telnet | 2323 | 23 | TCP | `tcp.js` | ✅ | ✅ (Cisco show commands) |
-| SMTP | 2525 | 25 | TCP | `tcp.js` | ✅ | ❌ |
-| MySQL | 3306 | 3306 | TCP | `tcp.js` | ✅ | ✅ (handshake + rogue INFILE) |
+| SMTP | 2525 | 25 | TCP | `tcp.js` | ✅ | ✅ (HELO/EHLO/MAIL/RCPT/DATA) |
+| MySQL | 3306 | 3306 | TCP | `tcp.js` | ❌ | ✅ (handshake + rogue INFILE) |
 | Redis | 6379 | 6379 | TCP | `tcp.js` | ✅ | ✅ (PING, KEYS, GET, INFO) |
 | Git | 9418 | 9418 | TCP | `tcp.js` | ❌ | ✅ (infinite refs tarpit) |
 | VNC | 5900 | 5900 | TCP | `tcp.js` | ❌ | ✅ (RFB 3.8 handshake) |
-| RDP | 3389 | 3389 | TCP | `tcp.js` | ❌ | ✅ (X.224 + MCS handshake) |
-| MSSQL | 1433 (14330 in Docker) | 1433 | TCP | `mssql.js` | ❌ | ✅ (TDS prelogin + login) |
+| RDP | 3389 | 3389 | TCP | `tcp.js` | ❌ | ✅ (X.224 Connection Confirm) |
+| MSSQL | 1433 (14330 in Docker) | 1433 | TCP | `mssql.js` | ❌ | ✅ (TDS prelogin + login failed) |
 | SNMP | 161 (16100 in Docker) | 161/udp | UDP | `snmp.js` | ❌ | ✅ (BER-encoded responses) |
-| HTTP Proxy | 8080 (8180 in Docker) | not published | TCP | `httpproxy.js` | ❌ | ✅ (fake Squid CONNECT) |
+| HTTP Proxy | 8080 (8180 in Docker) | not published | TCP | `httpproxy.js` | ❌ | ✅ (fake Squid, denies with 403) |
 
 MSSQL, SNMP and HTTP Proxy are disabled by default. Ports below 1024 need root or a redirect, so the
 Docker setup listens on a high port inside the container (`14330`, `16100`, `8180`): set the same value
@@ -32,7 +32,7 @@ public port. Without Docker, redirect the standard port to the listen port with 
 
 | Detector | Source | Handler |
 |----------|--------|---------|
-| Samba/SMB | Samba logs (`/var/log/samba/log.*`) | `samba.js` |
+| Samba/SMB | Samba full_audit log (`/var/log/samba/full_audit.log`) | `samba.js` |
 | Port Scans | Syslog (`/var/log/syslog`) | `portscan.js` |
 
 ---
@@ -43,7 +43,7 @@ The main web honeypot. Uses Express to catch ALL requests.
 
 **Request processing order:**
 1. `/health` → instant OK (monitoring)
-2. Anti-timing jitter → 150-800ms delay (anti-fingerprint)
+2. Anti-timing jitter → 150-800ms delay on every route except `/health` and `/api/fingerprint`
 3. `/api/fingerprint` → captures browser fingerprint data
 4. `/robots.txt` → serves crawl trap
 5. Rate limiter → 30 req/min per IP
@@ -78,40 +78,40 @@ Interactive fake bash shell with canary filesystem.
 - Tarpit commands: `ping` (infinite), `find`/`grep` (slow drip), `nmap` (fake progress)
 
 **SSH Tarpit (Endlessh-style):**
-- Separate listener on port 2200
-- Sends infinite SSH banner lines (1 byte every 10s)
+- Optional (disabled by default): separate listeners on `tarpit_ports` (222, 2200, 8022)
+- Sends infinite SSH banner lines (one random 64-character line every 10s)
 - Wastes scanner resources without ever completing handshake
 
 ---
 
 ## TCP Multi-Protocol (`tcp.js`)
 
-Single handler that identifies the protocol from the first bytes received.
+Shared handler. Each protocol has its own listener and is selected by port.
 
 ### FTP
 - Banner: `220 (vsFTPd 3.0.5)`
 - Accepts all credentials
-- AI-generated directory listings
+- Static fake directory listing; other commands go to the AI
 - PASV mode dynamically returns the socket's local IP address (or a generic fallback if unavailable) and a random passive port.
 
 ### Telnet
 - Cisco IOS mode with static `show` command responses
-- 17 static commands: `show running-config`, `show ip route`, `show interfaces`, etc.
+- 13 static commands (Cisco `show …`, MikroTik `/… print`, `exit`)
 - Falls through to AI for unknown commands
 
 ### SMTP
 - Banner: `220 mail.example.com ESMTP Postfix`
 - Accepts all EHLO/MAIL FROM/RCPT TO/DATA
-- Logs complete email content
+- Logs the first 500 characters of the message body
 
 ### MySQL
 - Full MySQL 8.0 handshake with capability flags
-- Rogue server: sends LOAD DATA LOCAL INFILE request to steal attacker files
-- Target files: `/etc/passwd`, `.bash_history`, `.ssh/id_rsa`, `.my.cnf`
+- Rogue server: after a suspicious query, sends a LOAD DATA LOCAL INFILE request and logs the size of what the client sends back
+- Requested file: `/etc/passwd` or `C:\Windows\win.ini` (random)
 
 ### Redis
 - RESP protocol implementation
-- Static responses for: PING, KEYS, GET, SET, DEL, INFO, AUTH, CONFIG, QUIT
+- Static responses for: PING, KEYS, GET, SET, DEL, INFO, AUTH, QUIT
 - Returns fake data: session tokens, database passwords, API keys
 - MONITOR command → floods fake Redis logs at 20/sec
 
@@ -126,18 +126,17 @@ Single handler that identifies the protocol from the first bytes received.
 
 ### RDP
 - X.224 Connection Confirm
-- MCS Connect Response with GCC Conference data
+- Captures the `mstshash` username from the connection request
 
 ---
 
 ## MSSQL (`mssql.js`)
 
-Fake SQL Server 2019 with TDS (Tabular Data Stream) protocol.
+Fake SQL Server 2012 with TDS (Tabular Data Stream) protocol.
 
 - TDS PRELOGIN response with version, encryption, instance info
-- LOGIN7 response with LOGINACK + DONE tokens
-- Fake server name: `SQLSERVER01`
-- Version: 15.0.2000 (SQL Server 2019)
+- LOGIN7: captures the credentials, returns error 18456 (login failed) and closes
+- Version: 11.0.3128 (SQL Server 2012)
 
 ---
 
@@ -148,23 +147,23 @@ UDP-based SNMP v1/v2c agent.
 - BER-encoded request/response parsing
 - Community string handling (`public`/`private`)
 - Supported OIDs:
-  - `1.3.6.1.2.1.1.1.0` → sysDescr (Debian GNU/Linux 12)
+  - `1.3.6.1.2.1.1.1.0` → sysDescr (`Linux <hostname> 6.1.0-18-amd64 … Debian 6.1.76-1 … x86_64`)
+  - `1.3.6.1.2.1.1.2.0` → sysObjectID
   - `1.3.6.1.2.1.1.3.0` → sysUpTime
-  - `1.3.6.1.2.1.1.4.0` → sysContact
   - `1.3.6.1.2.1.1.5.0` → sysName
-  - `1.3.6.1.2.1.1.6.0` → sysLocation
+  - `1.3.6.1.2.1.1.7.0` → sysServices
   - `1.3.6.1.2.1.2.1.0` → ifNumber
+  - Any other OID → the sysDescr string
 
 ---
 
 ## HTTP Proxy (`httpproxy.js`)
 
-Fake Squid 5.7 open proxy.
+Fake Squid 4.15 proxy that denies every request.
 
 - Captures CONNECT tunnel requests (destination host + port)
-- Returns `200 Connection Established` with Squid-style headers
-- Logs proxy destination for intelligence
-- Non-CONNECT requests get a Squid error page
+- Returns `403 Forbidden` with a Squid error page, so no tunnel is ever opened
+- Logs the requested destination for intelligence
 
 ---
 
@@ -182,7 +181,7 @@ A passive log detector that integrates with standard Samba installations using t
   - SMB Operation (e.g., `open`, `unlink`, `rename`)
   - Operation Status (e.g., `ok`, `fail`)
   - Target File/Directory path
-- **Actions:** Logs warning events to the main system, reports malicious IPs to external intelligence systems, and triggers a backfire scan against the scanner IP.
+- **Actions:** Logs warning events to the main system, and reports the IP to the configured intelligence platforms. If `backfire.enabled` is `true` (off by default), it also port-scans that IP.
 
 ---
 
@@ -198,7 +197,7 @@ A passive log detector that parses kernel/firewall logs for port scanning activi
   - Source Port (SPT)
   - Destination Port (DPT)
   - Protocol (TCP or UDP)
-- **Actions:** Emits a warning log, registers a structured security event, reports the scanner IP to configured intelligence feeds (e.g., AbuseIPDB), and automatically fires back a port scan via the backfire module.
+- **Actions:** Once an IP hits 5 or more distinct ports within 60s, logs a warning and records an event. The IP is not sent to third parties, because the source of a SYN packet can be spoofed.
 
 ---
 
@@ -219,4 +218,4 @@ A decoy server implementing the Model Context Protocol (MCP) standard, running o
   - It returns a realistic permission error (e.g. `Access temporarily denied. Invalid api_key...`).
   - Logs a warning and logs the event to `events.json` with `"action": "tarpit"` and `"severity": "critical"`.
   - Reports the attacker's IP to all configured intelligence platforms.
-  - Triggers a reverse portscan backfire check against the attacker IP.
+  - If `backfire.enabled` is `true` (off by default), port-scans the attacker IP.
