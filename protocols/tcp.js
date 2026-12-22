@@ -16,6 +16,7 @@ const ai       = require('../ai/engine');
 const crypto   = require('crypto');
 const traps    = require('../core/traps');
 const backfire = require('../core/backfire');
+const downloader = require('../core/downloader');
 const { sleep } = require('../core/jitter');
 const hostProfile = require('../core/hostProfile');
 const { safeRegexMatch, normalizeIP, pruneDir, bulk } = require('../core/utils');
@@ -626,6 +627,12 @@ function startServer(proto, port) {
                     comment: `${proto.key.toUpperCase()} unauthorized access: "${safeInput.substring(0, 100)}"`,
                     categories: proto.categories
                 }).catch(() => {});
+
+                // Capture the malware the bot asks for, as SSH and HTTP do (same downloader caps)
+                if (proto.key === 'telnet') {
+                    const urls = downloader.extractURLs(line);
+                    if (urls.length > 0) downloader.processDownload(urls[0], ip, 'telnet').catch(() => {});
+                }
             }
 
             // Enqueue for sequential AI processing
