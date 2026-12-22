@@ -478,6 +478,35 @@ async function mysqlQuery(ip, query) {
     return s;
 }
 
+test('MySQL: a 65 KB query of near-matches does not block the process', async () => {
+    tcp.resetTCPRateLimits();
+    const ip = '203.0.113.83';
+    let last = performance.now();
+    let blocked = 0;
+    const tick = setInterval(() => { const now = performance.now(); blocked = Math.max(blocked, now - last); last = now; }, 5);
+    try {
+        const s = await mysqlQuery(ip, 'select '.repeat(9361).slice(0, 65530));
+        // the PING behind the query is answered once the query is done
+        s.write(mysqlPacket(0, Buffer.from([0x0e])));
+        assert.ok(await waitFor(() => s.buf.length >= 78 + 11 + 11 + 11, 10000), 'both answered');
+        await sleep(10);
+        assert.ok(blocked < 200, `event loop blocked ${blocked.toFixed(0)} ms`);
+        s.destroy();
+    } finally { clearInterval(tick); }
+});
+
+test('a client that sends and never reads is cut', async () => {
+    const s = await connectAs('10.0.0.84', PORTS.redis); // local origin: no per-IP event cap
+    s.pause();
+    const send = setInterval(() => s.write('INFO\r\n'.repeat(200)), 5);
+    try {
+        assert.ok(await waitFor(() => s.peer.destroyed, 5000), `not cut, ${mb(s.peer.writableLength)} pending`);
+    } finally {
+        clearInterval(send);
+        s.destroy();
+    }
+});
+
 test('MySQL INFILE: size and name in the event, content never on disk or in the log; empty file ignored', async () => {
     tcp.resetTCPRateLimits();
     const exfilDir = path.join(root, 'logs/exfiltrated');
