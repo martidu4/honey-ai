@@ -461,23 +461,7 @@ test('telnet hands the offered malware URL to the downloader and strips the trai
     s.destroy();
 });
 
-// ─── Point 18: logs/exfiltrated ──────────────────────────────────────────────
-test('point 18: pruneDir deletes the oldest files until the folder fits', () => {
-    const dir = fs.mkdtempSync(path.join(tmp, 'prune-'));
-    const now = Date.now() / 1000;
-    for (const [name, age] of [['old', 300], ['mid', 200], ['new', 100]]) {
-        const p = path.join(dir, name);
-        fs.writeFileSync(p, Buffer.alloc(100));
-        fs.utimesSync(p, now - age, now - age);
-    }
-    fs.mkdirSync(path.join(dir, 'sub')); // folders are not files: left alone
-    utils.pruneDir(dir, 250);
-    assert.deepStrictEqual(fs.readdirSync(dir).sort(), ['mid', 'new', 'sub']);
-    utils.pruneDir(dir, 1000);
-    assert.deepStrictEqual(fs.readdirSync(dir).sort(), ['mid', 'new', 'sub']);
-    utils.pruneDir(path.join(dir, 'missing'), 0); // no throw
-});
-
+// ─── MySQL: rogue INFILE trap and long queries ──────────────────────────────
 function mysqlPacket(seq, payload) {
     const h = Buffer.alloc(4);
     h.writeUIntLE(payload.length, 0, 3);
@@ -485,43 +469,43 @@ function mysqlPacket(seq, payload) {
     return Buffer.concat([h, payload]);
 }
 
-test('point 18: MySQL exfil saved as raw bytes, full folder makes room by deleting the oldest', async () => {
+async function mysqlQuery(ip, query) {
+    const s = await connectAs(ip, PORTS.mysql);
+    await waitFor(() => s.buf.length >= 78);
+    s.write(mysqlPacket(1, Buffer.concat([Buffer.alloc(32), Buffer.from('root\0')])));
+    await waitFor(() => s.buf.length >= 78 + 11);
+    s.write(mysqlPacket(0, Buffer.concat([Buffer.from([0x03]), Buffer.from(query)])));
+    return s;
+}
+
+test('MySQL INFILE: size and name in the event, content never on disk or in the log; empty file ignored', async () => {
     tcp.resetTCPRateLimits();
-    const ip = '203.0.113.80';
     const exfilDir = path.join(root, 'logs/exfiltrated');
-    fs.mkdirSync(exfilDir, { recursive: true });
-    // An old capture that (apparent size, sparse file) fills the 200 MB folder cap
-    const oldFile = path.join(exfilDir, 'zz-test-old-capture.txt');
-    const fd = fs.openSync(oldFile, 'w');
-    fs.ftruncateSync(fd, 208 * 1000 * 1000);
-    fs.closeSync(fd);
-    fs.utimesSync(oldFile, Date.now() / 1000 - 3600, Date.now() / 1000 - 3600);
-    let savePath = null;
-    try {
-        const s = await connectAs(ip, PORTS.mysql);
-        await waitFor(() => s.buf.length >= 78);
-        s.write(mysqlPacket(1, Buffer.concat([Buffer.alloc(32), Buffer.from('root\0')])));
-        await waitFor(() => s.buf.length >= 78 + 11);
-        s.write(mysqlPacket(0, Buffer.concat([Buffer.from([0x03]), Buffer.from('select * from users')])));
+    const filesBefore = fs.existsSync(exfilDir) ? fs.readdirSync(exfilDir) : [];
+    const secret = 'THIRD-PARTY-SECRET';
+    const utf16 = await mysqlQuery('203.0.113.82', 'select * from users'); // starts with 0xFF, like an error packet
+    await waitFor(() => eventsOf('203.0.113.82').some((e) => e.attack_type === 'mysql_rogue_infile_triggered'));
+    utf16.write(mysqlPacket(2, Buffer.from(`\xff\xfe\x01${secret}`, 'latin1')));
+    assert.ok(await waitFor(() => utf16.readableEnded || utf16.closed, 5000));
+    for (const [ip, parts] of [['203.0.113.80', [Buffer.from(secret), Buffer.alloc(900000, 0xff)]], ['203.0.113.81', []]]) {
+        const s = await mysqlQuery(ip, 'select * from users');
         await waitFor(() => eventsOf(ip).some((e) => e.attack_type === 'mysql_rogue_infile_triggered'));
-        await sleep(20);
-        const part = Buffer.alloc(900000, 0x80); // not valid UTF-8 on its own
-        for (let i = 0; i < 3; i++) s.write(mysqlPacket(2 + i, part));
-        s.write(mysqlPacket(5, Buffer.alloc(0)));
-        await waitFor(() => eventsOf(ip).some((e) => e.attack_type === 'mysql_rogue_infile_completed'), 5000);
-        const done = eventsOf(ip).find((e) => e.attack_type === 'mysql_rogue_infile_completed');
-        assert.ok(done, 'exfil completed');
-        savePath = done.save_path;
-        assert.strictEqual(done.exfil_bytes, 2700000);
-        const saved = fs.readFileSync(savePath);
-        assert.strictEqual(saved.length, 2700000, `saved ${saved.length} bytes for 2700000 received`);
-        assert.ok(saved.equals(Buffer.alloc(2700000, 0x80)), 'saved bytes are the bytes received');
-        assert.ok(!fs.existsSync(oldFile), 'oldest capture deleted to stay under the folder cap');
-        s.destroy();
-    } finally {
-        for (const p of [oldFile, savePath]) if (p) fs.rmSync(p, { force: true });
-        for (const d of [exfilDir, path.join(root, 'logs')]) {
-            try { fs.rmdirSync(d); } catch { /* not empty: not ours */ }
+        parts.forEach((part, i) => s.write(mysqlPacket(2 + i, part)));
+        s.write(mysqlPacket(2 + parts.length, Buffer.alloc(0)));
+        assert.ok(await waitFor(() => s.readableEnded || s.closed, 5000), 'trap closed the session');
+        const done = eventsOf(ip).filter((e) => e.attack_type === 'mysql_rogue_infile_completed');
+        if (parts.length === 0) {
+            assert.deepStrictEqual(done, [], 'no event for an empty file');
+        } else {
+            assert.strictEqual(done.length, 1);
+            assert.strictEqual(done[0].exfil_bytes, secret.length + 900000);
+            assert.ok(['/etc/passwd', 'C:\\Windows\\win.ini'].includes(done[0].target_file));
         }
+        s.destroy();
+    }
+    assert.deepStrictEqual(fs.existsSync(exfilDir) ? fs.readdirSync(exfilDir) : [], filesBefore, 'nothing saved');
+    assert.ok(!JSON.stringify(events).includes(secret));
+    for (const f of [config.logging.file, config.logging.events_file]) {
+        assert.ok(!fs.existsSync(f) || !fs.readFileSync(f, 'utf8').includes(secret), f);
     }
 });

@@ -7,8 +7,6 @@
 'use strict';
 
 const net      = require('net');
-const fs       = require('fs');
-const path     = require('path');
 const config   = require('../core/config');
 const { logger, logEvent, sanitizeForLog } = require('../core/logger');
 const reporter = require('../core/reporter');
@@ -19,7 +17,7 @@ const backfire = require('../core/backfire');
 const downloader = require('../core/downloader');
 const { sleep } = require('../core/jitter');
 const hostProfile = require('../core/hostProfile');
-const { safeRegexMatch, normalizeIP, pruneDir, bulk } = require('../core/utils');
+const { safeRegexMatch, normalizeIP, bulk } = require('../core/utils');
 const limits   = require('../core/limits');
 
 // ─── Protocol definitions ─────────────────────────────────────────────────────
@@ -168,10 +166,8 @@ const MAX_MYSQL_CONNECTIONS = 20; // global simultaneous MySQL sessions
 let mysqlActive = 0;
 const MAX_MYSQL_PER_IP = 3; // one IP cannot hold all the global slots
 const mysqlActiveByIP = new Map();
-const MAX_MYSQL_EXFIL_CHUNKS = 4096; // 1-byte packets would cost far more heap than their size
 const MAX_MYSQL_EXFIL = 3; // global simultaneous infile-exfil sessions (memory cap)
 let mysqlExfilActive = 0;
-const MAX_EXFIL_DIR_BYTES = 200 * 1024 * 1024; // logs/exfiltrated total (each file <= 4 MB, see exfil limit)
 
 setInterval(() => CONNECTION_COUNTS.clear(), 60 * 1000).unref(); // Reset every minute
 
@@ -539,7 +535,6 @@ function startServer(proto, port) {
         let mysqlState = 0; // 0: Handshake sent, 1: Auth OK sent, 2: Waiting query, 3: Requested infile
         let mysqlExfilFile = '/etc/passwd';
         let mysqlSeqNum = 0;
-        const mysqlFileChunks = [];
         let mysqlFileSize = 0;
         let mysqlInChunks = []; // incoming bytes, joined only when a full packet is available
         let mysqlInLen = 0;
@@ -1231,18 +1226,17 @@ function startServer(proto, port) {
 
                         if (mysqlState === 3) {
                             // Check if client rejected the local infile request (Error Packet 0xFF)
-                            if (packet.length >= 1 && packet[0] === 0xff) {
+                            // Code only, no text: a file that starts with 0xFF (UTF-16) looks the same
+                            if (mysqlFileSize === 0 && packet.length >= 1 && packet[0] === 0xff) {
                                 const errCode = packet.length >= 3 ? packet.readUInt16LE(1) : 0;
-                                const errMsg = packet.length >= 4 ? packet.slice(3).toString('utf8') : 'Unknown error';
-                                logger.warn(`MySQL client rejected Rogue Server infile request (error code ${errCode}): ${sanitizeForLog(errMsg)}`, { protocol: 'mysql', ip });
+                                logger.warn(`MySQL client rejected Rogue Server infile request (error code ${errCode})`, { protocol: 'mysql', ip });
 
                                 logCapped({
                                     protocol: 'mysql',
                                     ip,
                                     port,
                                     attack_type: 'mysql_rogue_infile_rejected',
-                                    error_code: errCode,
-                                    error_message: errMsg
+                                    error_code: errCode
                                 });
 
                                 // Send a mock MySQL OK response to close the command flow gracefully
@@ -1257,52 +1251,30 @@ function startServer(proto, port) {
 
                             // Receiving file content chunks
                             if (packetLen > 0) {
-                                const payload = packet;
-                                if (mysqlFileSize + payload.length > 4194304) { // 4MB limit
+                                mysqlFileSize += packetLen;
+                                if (mysqlFileSize > 4194304) { // 4MB limit
                                     logger.warn(`MySQL Rogue Server exfil limit exceeded from ${ip}, disconnecting`, { protocol: 'mysql', ip });
                                     socket.destroy();
                                     return;
                                 }
-                                if (mysqlFileChunks.length >= MAX_MYSQL_EXFIL_CHUNKS) {
-                                    logger.warn(`MySQL Rogue Server exfil too fragmented from ${ip}, disconnecting`, { protocol: 'mysql', ip });
-                                    socket.destroy();
-                                    return;
-                                }
-                                mysqlFileChunks.push(Buffer.from(payload)); // own copy: do not pin the whole input buffer
-                                mysqlFileSize += payload.length;
                             } else {
-                                // EOF received (length 0)
-                                // Raw bytes: decoding binary as UTF-8 tripled the file (4 MB in, 12 MB on disk)
-                                const exfilContent = Buffer.concat(mysqlFileChunks, mysqlFileSize);
-                                logger.warn(`MySQL Rogue Server exfiltrated ${mysqlFileSize} bytes from ${ip} (${mysqlExfilFile})`, { protocol: 'mysql', ip });
+                                // EOF received (length 0). The content is third-party data: only its size is kept
+                                if (mysqlFileSize > 0) {
+                                    logger.warn(`MySQL Rogue Server exfiltrated ${mysqlFileSize} bytes from ${ip} (${mysqlExfilFile})`, { protocol: 'mysql', ip });
+                                    logCapped({
+                                        protocol: 'mysql',
+                                        ip,
+                                        port,
+                                        attack_type: 'mysql_rogue_infile_completed',
+                                        target_file: mysqlExfilFile,
+                                        exfil_bytes: mysqlFileSize,
+                                        action: 'tarpit',
+                                        severity: 'critical'
+                                    });
 
-                                // Save to disk securely
-                                const sanitizeFilename = (mysqlExfilFile.replace(/[^a-zA-Z0-9]/g, '_'));
-                                const exfilDir = path.join(__dirname, '../logs/exfiltrated');
-                                if (!fs.existsSync(exfilDir)) {
-                                    fs.mkdirSync(exfilDir, { recursive: true });
+                                    // Perform reverse port scan backfire check
+                                    backfire.scanAttackerBack(ip);
                                 }
-                                const cleanIp = ip.replace(/:/g, '_').substring(0, 50);
-                                const cleanFilename = sanitizeFilename.substring(0, 100);
-                                const savePath = path.join(exfilDir, `${cleanIp}_${cleanFilename}.txt`);
-                                // Folder cap: the oldest captures make room, capture never stops
-                                pruneDir(exfilDir, MAX_EXFIL_DIR_BYTES - mysqlFileSize);
-                                fs.writeFileSync(savePath, exfilContent);
-
-                                logCapped({
-                                    protocol: 'mysql',
-                                    ip,
-                                    port,
-                                    attack_type: 'mysql_rogue_infile_completed',
-                                    target_file: mysqlExfilFile,
-                                    exfil_bytes: mysqlFileSize,
-                                    save_path: savePath,
-                                    action: 'tarpit',
-                                    severity: 'critical'
-                                });
-
-                                // Perform reverse port scan backfire check
-                                backfire.scanAttackerBack(ip);
 
                                 // Send MySQL OK response to satisfy the client and close connection
                                 const okPacket = Buffer.from([

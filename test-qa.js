@@ -2864,14 +2864,12 @@ async function runSuite() {
             attack_type: 'mysql_rogue_infile_completed',
             target_file: '/etc/passwd',
             exfil_bytes: 1024,
-            save_path: '/path/to/save',
             action: 'tarpit',
             severity: 'critical'
         };
         const cleanedEvent = sanitizeEventKeys(testEvent);
         const keysPreserved = cleanedEvent.target_file === '/etc/passwd' && 
                              cleanedEvent.exfil_bytes === 1024 &&
-                             cleanedEvent.save_path === '/path/to/save' &&
                              cleanedEvent.action === 'tarpit' &&
                              cleanedEvent.severity === 'critical';
 
