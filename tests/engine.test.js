@@ -281,6 +281,22 @@ test('engine: fixed answers to the commands bots use to check the machine', asyn
     assert.ok((await ask('cat /proc/cpuinfo', 'ssh')).includes(`: ${model}`), 'same CPU in lscpu and /proc/cpuinfo');
 });
 
+test('engine: piped filters cannot multiply a short line into megabytes', async () => {
+    const ai = require('../ai/engine');
+    const bombs = [
+        `echo a | sed '${Array(9).fill('s/a/aaaaaaaaaa/g').join(';')}'`,
+        `echo aaaaaaaa${" | awk '{print $0,$0}'".repeat(30)}`,
+        `echo a${" | sed 's/a/aaaaaaaaaaaaaaaa/g'".repeat(8)}`,
+    ];
+    bombs.push('echo x | >/dev/null'); // pipe into nothing: used to throw
+    for (const cmd of bombs) {
+        const started = Date.now();
+        const out = await ai.generate({ protocol: 'telnet', attackerInput: cmd, context: { ip: '203.0.113.77' } });
+        assert.ok(String(out).length < 65536, `${cmd.slice(0, 40)}: ${String(out).length} chars`);
+        assert.ok(Date.now() - started < 1000, `${cmd.slice(0, 40)}: ${Date.now() - started} ms`);
+    }
+});
+
 test('19 engine: fallbacks name the command and carry no fixed Apache/127.0.0.1 text', () => {
     const ai = require('../ai/engine');
     assert.equal(ai.getFallback('ssh', { cmd: 'foo bar' }), '-bash: foo: command not found');

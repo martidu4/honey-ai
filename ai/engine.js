@@ -364,6 +364,10 @@ kubectl and docker commands return the usual column-aligned tables.`
 // `uname -m | awk '{printf $1}'`, `echo -e "\x6F\x6B"`, `cat /proc/mounts; /bin/busybox TOKEN`.
 // It only answers when it knows EVERY command of the line; otherwise null and the whole line
 // goes on to the plain static answers and the LLM, as before.
+// Both caps matter: `sed 's/a/aaaaaaaaaa/g;…'` or `| awk '{print $0 $0}' | …` multiply their input at
+// every step, and a 150-byte line reached 100 MB.
+const MAX_SHELL_LINE = 2048;
+const MAX_SHELL_OUTPUT = 16384;
 const PROC_FILES = new Map([
     ['/proc/cpuinfo', hostProfile.cpuinfo],
     // Debian 12, same disks as `df` and `mount`
@@ -489,6 +493,7 @@ function runFilter([name, ...args], text) {
             const re = m && filterRegex(m[1], m[3]);
             if (!re || /[+?|]/.test(m[1])) return null;
             out = out.map((l) => l.replace(re, () => m[2]));
+            if (out.reduce((n, l) => n + l.length, 0) > MAX_SHELL_OUTPUT) return null;
         }
         return out.join('\n');
     }
@@ -517,6 +522,7 @@ function runShellCommand(words) {
 const SHELL_TOKEN_RE = /([ \t]+)|(\|\||&&|[|;\n])|((?<![^\s;|&])[12&])?>>?(?:&[12]|[ \t]*[^\s;|&<>'"$`()]+)|'([^']*)'|"((?:[^"\\$`]|\\[^])*)"|\\([^])|([^\s;|&<>'"\\$`(){}#]+)/y;
 
 function runShellLine(line) {
+    if (line.length > MAX_SHELL_LINE) return null;
     const out = [];
     let ok = true;      // exit status of the last command that ran
     let op = ';';       // operator before the current pipeline
@@ -530,11 +536,11 @@ function runShellLine(line) {
         if (word !== null) words.push(word);
         const skip = (op === '&&' && !ok) || (op === '||' && ok);
         const empty = words.length === 0 && !quiet;
-        if (empty && (next === '|' || text !== null)) return false;
+        if (words.length === 0 && (next === '|' || text !== null)) return false; // `x | >file`, `| x`
         let result = '';
         if (!empty) {
             if (!skip) result = text === null ? runShellCommand(words) : runFilter(words, text);
-            if (result === null) return false;
+            if (result === null || result.length > MAX_SHELL_OUTPUT) return false;
             if (quiet) result = '';
         }
         const isGrep = /^e?grep$/.test(commandName(words[0] || ''));
