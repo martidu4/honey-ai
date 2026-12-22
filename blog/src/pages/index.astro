@@ -54,7 +54,7 @@ const totalUniqueIPs = allReports.reduce((s, r) => s + (r.data.cowrie_ips ?? 0) 
           <span class="lbl">Reports sent</span>
         </div>
         <div class="stat-card">
-          <span class="val cyan">{countryStats.protocols.length}</span>
+          <span class="val cyan">{(countryStats as any).protocols?.length ?? '—'}</span>
           <span class="lbl">Protocols</span>
         </div>
       </div>
