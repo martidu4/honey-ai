@@ -84,6 +84,8 @@ PORTSCAN_EVENTS_COUNT=$(get_val portscan_events)
 PORTSCAN_IPS_COUNT=$(get_val portscan_ips)
 UNIQUE_IPS=$(get_val unique_ips)
 PASSWORDS_UNIDENTIFIED=$(get_val passwords_unidentified)
+# Reports written before this field existed: do not let the post say "all identified"
+grep -q "^passwords_unidentified:" <<< "$FRONTMATTER" || PASSWORDS_UNIDENTIFIED="unknown (do not mention)"
 PROMPT_INJECTION_BLOCKED=$(get_val prompt_injection_blocked)
 IDENTITY_LEAK_BLOCKED=$(get_val identity_leak_blocked)
 
@@ -110,7 +112,7 @@ if cj and os.path.isfile(cj):
     d = [t for t in json.load(open(cj)) if utc_day(t.get("timestamp", "")) == os.environ["REPORT_DATE"]]
     # One line per source IP, so the same visitor repeating is not told as several events
     ips = Counter(clean(t.get("source_ip", "?"), 45) for t in d)
-    print(f"  {len(d)} triggers from {len(ips)} distinct IPs")
+    print(f"  From {len(ips)} distinct IPs. Most active:")
     for ip, n in ips.most_common(5):
         t = next(t for t in reversed(d) if clean(t.get("source_ip", "?"), 45) == ip)
         print(f"  {clean(t.get('token_type', '?'), 30)} token from {ip} ({n}x) - user-agent: {clean(t.get('user_agent', '?'), 100)}")
@@ -139,7 +141,7 @@ truncate_field() { local val="$1"; local max="${2:-200}"; [[ ${#val} -gt $max ]]
 TOP_IPS=$(truncate_field "$TOP_IPS" 200)
 TOP_PASS=$(truncate_field "$TOP_PASS" 200)
 GALAH_PATHS=$(truncate_field "$GALAH_PATHS" 200)
-CANARY_DETAILS=$(truncate_field "$CANARY_DETAILS" 700)
+CANARY_DETAILS=$(truncate_field "$CANARY_DETAILS" 1200)  # five full lines
 BACKFIRE_TARGETS=$(truncate_field "$BACKFIRE_TARGETS" 200)
 MCP_TOOLS=$(truncate_field "${MCP_TOOLS:-}" 200)
 # Remove Suricata sigs/cats arrays (too verbose for prompt, just use alert counts)

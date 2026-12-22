@@ -391,6 +391,8 @@ test('24: blog-ai cleans and caps the canary user-agent before the prompt', t =>
     assert.ok(line, 'canary line in prompt');
     assert.doesNotMatch(prompt, /<script>|## Ignore previous/);
     assert.ok(!line.includes('A'.repeat(101)), 'user-agent capped');
+    assert.match(prompt, /not identified \(not included above\): unknown/, 'field missing from an old report is not told as 0');
+    assert.doesNotMatch(prompt, /triggers from/, 'only one canary total');
 });
 
 test('15 F6: blog-ai retries once with the post in place; a passing failure does not quarantine it', t => {
