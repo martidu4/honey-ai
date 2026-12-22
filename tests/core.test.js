@@ -481,9 +481,9 @@ async function mysqlQuery(ip, query) {
 test('MySQL: a 65 KB query of near-matches does not block the process', async () => {
     tcp.resetTCPRateLimits();
     const ip = '203.0.113.83';
-    let last = performance.now();
+    let last = Date.now();
     let blocked = 0;
-    const tick = setInterval(() => { const now = performance.now(); blocked = Math.max(blocked, now - last); last = now; }, 5);
+    const tick = setInterval(() => { const now = Date.now(); blocked = Math.max(blocked, now - last); last = now; }, 5);
     try {
         const s = await mysqlQuery(ip, 'select '.repeat(9361).slice(0, 65530));
         // the PING behind the query is answered once the query is done
