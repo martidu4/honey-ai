@@ -262,7 +262,9 @@ function start(customPort) {
             overBudget = out !== event;
             if (out) logEvent(out);
         };
-        const report = (...a) => (viaProxy || overBudget) ? Promise.resolve() : reporter.report(...a);
+        // A request some other web page made the visitor's browser send is logged, never reported
+        const embedded = isEmbeddedRequest(req.headers);
+        const report = (...a) => (viaProxy || overBudget || embedded) ? Promise.resolve() : reporter.report(...a);
         const path   = req.url.substring(0, 256);   // Cap path length
         const cleanPath = path.split('?')[0].toLowerCase();
         let normPath = cleanPath.replace(/\/+/g, '/');
@@ -463,6 +465,9 @@ function start(customPort) {
 
         const attackType    = classifyHTTP(path, body, ua);
         const attackerInput = `Method: ${method}\nPath: ${path}\nUser-Agent: ${ua}\nBody: ${body}`;
+        // No attack signature: ordinary paths and unknown ones (LLM branch) are logged, not reported
+        const unsigned = attackType === 'probe' && urls.length === 0 && !PAYLOAD_RE.test(`${combinedInput} ${ua}`);
+        const ordinaryVisit = unsigned && ORDINARY_PATH_RE.test(normPath);
 
         // ── Check static cache first (0% CPU) ──────────────────────────────
         const staticCache = getHttpCache();
@@ -470,7 +475,7 @@ function start(customPort) {
         if (cachedResponse) {
             logger.info("HTTP cache hit: " + path, { protocol: "http", ip });
             logEv({ protocol: "http", ip, method, path, user_agent: ua, attack_type: attackType, response_bytes: cachedResponse.length, cache_hit: true });
-            report(ip, { protocol: "http", port: cfg.port, comment: "HTTP " + method + " " + path + " (" + attackType + ", cached). UA: " + ua.substring(0, 100), categories: "21,14" }).catch(function(){});
+            if (!ordinaryVisit) report(ip, { protocol: "http", port: cfg.port, comment: "HTTP " + method + " " + path + " (" + attackType + ", cached). UA: " + ua.substring(0, 100), categories: "21,14" }).catch(function(){});
             res.setHeader("Content-Type", "text/html; charset=UTF-8");
             return res.status(200).send(cachedResponse);
         }
@@ -534,7 +539,7 @@ function start(customPort) {
             const scannerType = matchedScanner[0];
             logger.info(`Scanner static (${scannerType}): ${sanitizeForLog(path)}`, { protocol: 'http', ip });
             logEv({ protocol: 'http', ip, method, path, user_agent: ua, attack_type: attackType, response_bytes: 0, cache_hit: true });
-            report(ip, { protocol: 'http', port: cfg.port, comment: `HTTP ${method} ${path} (${scannerType}, static). UA: ${ua.substring(0, 100)}`, categories: '21,14' }).catch(() => {});
+            if (!ordinaryVisit) report(ip, { protocol: 'http', port: cfg.port, comment: `HTTP ${method} ${path} (${scannerType}, static). UA: ${ua.substring(0, 100)}`, categories: '21,14' }).catch(() => {});
 
             // Return realistic response based on scanner type
             if (scannerType === 'phpinfo') {
@@ -576,7 +581,7 @@ function start(customPort) {
         });
 
         // ── Report attacker async ──────────────────────────────────────────
-        report(ip, {
+        if (!unsigned) report(ip, {
             protocol: 'http',
             port: cfg.port,
             comment: `HTTP attack detected: ${method} ${path} (${attackType}). UA: ${ua.substring(0, 100)}`,
@@ -615,6 +620,28 @@ function start(customPort) {
         logger.info(`HTTP honeypot listening on :${port}`, { protocol: 'http' });
     });
     return server;
+}
+
+// ── What never gets an IP reported ───────────────────────────────────────────
+const ORDINARY_PATH_RE = /^\/(?:index\.html?|index\.php|favicon\.ico|apple-touch-icon[^/]*|robots\.txt|sitemap\.xml|\.well-known\/security\.txt|ads\.txt|humans\.txt)?$/;
+// Payloads classifyHTTP does not name (they stay 'probe' in the log): shellshock, ${jndi:...}, PHP injection
+const PAYLOAD_RE = /(?:\(|%28)(?:\)|%29)(?:\s|\+|%20)*(?:\{|%7b)|(?:\$|%24)(?:\{|%7b)|(?:<|%3c)\?php|call_user_func|allow_url_include/i;
+
+const hostOf = (url) => {
+    try { return new URL(url).hostname; } catch (_) { return ''; }
+};
+
+// True when another web page made the browser send this (image, iframe, form, fetch, link): whoever
+// writes that page picks the path, so reporting the visitor would let a third party choose the victims.
+function isEmbeddedRequest(headers) {
+    if (String(headers['sec-fetch-site']).toLowerCase() === 'cross-site') return true;
+    if (/^\s*image\//i.test(headers.accept || '')) return true;
+    if (headers.origin === 'null') return true; // sandboxed iframe or opaque origin
+    const own = hostOf(`http://${headers.host}`);
+    return [headers.referer, headers.origin].some(v => {
+        const host = v && hostOf(v);
+        return Boolean(host && own) && host !== own;
+    });
 }
 
 // ── Simple attack classifier (helps AI give better context) ──────────────────
