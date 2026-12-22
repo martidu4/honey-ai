@@ -281,7 +281,7 @@ function escapeDelimiters(input) {
 
 function sanitizeIndirectInjection(content) {
     if (!content) return content;
-    let clean = content;
+    let clean = content.slice(0, 4096); // several patterns are quadratic: 64 KB blocked the process for seconds
     INJECTION_PATTERNS.forEach(pattern => {
         const globalPattern = new RegExp(pattern.source, 'gi');
         clean = clean.replace(globalPattern, '[REDACTED_INJECTION_ATTEMPT]');

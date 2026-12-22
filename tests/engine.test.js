@@ -235,6 +235,52 @@ test('engine: HTTP gets the same per-IP LLM budget as the shells (crawler kept O
     } finally { axios.post = orig; }
 });
 
+// ── Audit 2026-12-22 ─────────────────────────────────────────────────────────
+test('engine: file contents are cut to 4 KB before the slow injection patterns', () => {
+    const ai = require('../ai/engine');
+    for (const word of ['komut', '지시', '指示']) {
+        const input = word.repeat(65536 / word.length);
+        const start = process.hrtime.bigint();
+        const out = ai.sanitizeIndirectInjection(input);
+        const ms = Number(process.hrtime.bigint() - start) / 1e6;
+        assert.equal(out.length, 4096);
+        assert.ok(ms < 200, `${word}: ${ms.toFixed(0)} ms`);
+    }
+});
+
+test('engine: fixed answers to the commands bots use to check the machine', async () => {
+    const ai = require('../ai/engine');
+    const hostProfile = require('../core/hostProfile');
+    const ask = (attackerInput, protocol = 'telnet') => ai.generate({ protocol, attackerInput, context: { ip: '198.51.100.200' } });
+    const cpus = String(hostProfile.cpuCount);
+    const rows = [
+        ['nproc', cpus],
+        ['cat /proc/cpuinfo | grep name | wc -l', cpus],
+        ['grep -c ^processor /proc/cpuinfo', cpus],
+        ['uname -m', 'x86_64'],
+        ["uname -m | awk '{printf $1}'", 'x86_64'],
+        ['echo -e "\\x6F\\x6B"', 'ok'],
+        ["/bin/busybox echo -e '\\157\\153'", 'ok'],
+        ['echo "\\x6F\\x6B"', '\\x6F\\x6B'],
+        ['/bin/busybox ECCHI', 'ECCHI: applet not found'],
+        ['busybox ECCHI', 'ECCHI: applet not found'],
+        ['enable; system; shell; sh; /bin/busybox ECCHI', 'ECCHI: applet not found'],
+        ['uname -m && nproc', `x86_64\n${cpus}`],
+        ...['enable', 'sh', 'shell', 'system', 'linuxshell', 'bash'].map((c) => [c, ''])
+    ];
+    for (const protocol of ['telnet', 'ssh']) {
+        for (const [cmd, expected] of rows) assert.equal(await ask(cmd, protocol), expected, `${protocol}: ${cmd}`);
+    }
+    assert.match(await ask("uptime | grep -ohe 'up .*' | sed 's/,//g' | awk '{ print $2\" \"$3 }'"), /^\d+ days$/);
+    assert.match(await ask("uptime | awk -F'load average: ' '{print $2}'"), /^[\d.]+, [\d.]+, [\d.]+$/);
+    assert.match(await ask('cat /proc/mounts'), /^\S+ \/ ext4 rw/m);
+
+    const lscpu = await ask('lscpu', 'ssh');
+    const model = /^Model name:\s+(.+)$/m.exec(lscpu)[1];
+    assert.match(lscpu, new RegExp(`^CPU\\(s\\):\\s+${cpus}$`, 'm'));
+    assert.ok((await ask('cat /proc/cpuinfo', 'ssh')).includes(`: ${model}`), 'same CPU in lscpu and /proc/cpuinfo');
+});
+
 test('19 engine: fallbacks name the command and carry no fixed Apache/127.0.0.1 text', () => {
     const ai = require('../ai/engine');
     assert.equal(ai.getFallback('ssh', { cmd: 'foo bar' }), '-bash: foo: command not found');
