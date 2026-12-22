@@ -13,7 +13,7 @@ export const GET: APIRoute = async (context) => {
     items: reports.map(report => ({
       title: `Daily Report — ${report.data.date.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })} [${report.data.severity.toUpperCase()}]`,
       pubDate: report.data.date,
-      description: `${report.data.cowrie_connections} SSH connections · ${report.data.cowrie_ips + report.data.opencanary_ips} unique IPs · ${report.data.abuseipdb_reported} reported to AbuseIPDB`,
+      description: `${report.data.cowrie_connections} SSH events · ${report.data.cowrie_ips + report.data.opencanary_ips} unique IPs · ${report.data.abuseipdb_reported} reported to AbuseIPDB`,
       link: `/reports/${report.data.date.toISOString().slice(0, 10)}/`,
     })),
     customData: '<language>en</language>',

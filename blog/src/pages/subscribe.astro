@@ -123,7 +123,7 @@ const recommended = [
       </h2>
       <p style="font-size:0.85rem; color:var(--text-dim); margin-bottom:1rem;">Copy-paste to install CrowdSec (blocks 60k+ IPs at firewall level) and add Blocklist.de to Pi-hole.</p>
       <pre class="terminal" set:html={`<span class="t-comment"># 1. Install CrowdSec — community firewall that blocks 60k+ known attackers</span>
-<span class="t-prompt">$</span> <span class="t-cmd">curl -s https://packagecloud.io/crowdsec/crowdsec/script.deb.sh | sudo bash</span>
+<span class="t-prompt">$</span> <span class="t-cmd">curl -s https://install.crowdsec.net | sudo sh</span>
 <span class="t-prompt">$</span> <span class="t-cmd">sudo apt install crowdsec crowdsec-firewall-bouncer-iptables</span>
 <span class="t-prompt">$</span> <span class="t-cmd">sudo cscli hub update && sudo cscli collections install crowdsecurity/linux</span>
 
@@ -131,15 +131,10 @@ const recommended = [
 <span class="t-out">https://lists.blocklist.de/lists/all.txt</span>
 <span class="t-out">https://lists.blocklist.de/lists/ssh.txt</span>
 <span class="t-out">https://lists.blocklist.de/lists/ftp.txt</span>
-<span class="t-out">https://lists.blocklist.de/lists/smtp.txt</span>
-<span class="t-out">https://raw.githubusercontent.com/nicehash/blocklist/main/README.md</span>
-<span class="t-out">https://raw.githubusercontent.com/nicehash/blocklist/main/blocklist.txt</span>
 <span class="t-out">https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/tif.mini.txt</span>
-<span class="t-out">https://raw.githubusercontent.com/nicehash/blocklist/main/README.md</span>
 <span class="t-out">https://raw.githubusercontent.com/DandelionSprout/adfilt/master/Alternate%20versions%20Anti-Malware%20List/AntiMalwareAdGuard.txt</span>
 <span class="t-out">https://iplists.firehol.org/files/firehol_level1.netset</span>
 <span class="t-out">https://www.spamhaus.org/drop/drop.txt</span>
-<span class="t-out">https://www.spamhaus.org/drop/edrop.txt</span>
 <span class="t-prompt">$</span> <span class="t-cmd">pihole -g</span>
 
 <span class="t-comment"># We use even more — see the full Recommended section below ↓</span>`}></pre>

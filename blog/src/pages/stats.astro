@@ -28,6 +28,7 @@ const barColors = reports.map(r => severityColors[r.data.severity] || '#334155')
 const passCount: Record<string, number> = {};
 for (const r of reports) {
   for (const pw of (r.data.top_passwords || [])) {
+    if (pw === '(unidentified hash)') continue; // many different passwords, not one
     passCount[pw] = (passCount[pw] || 0) + 1;
   }
 }
@@ -406,7 +407,7 @@ const statsData = JSON.stringify({ jsonDates, jsonSSH, jsonLogins, jsonIPs, json
 <div class="leaderboard">
   <!-- Global Country Ranking -->
   <div class="leaderboard-table">
-    <h3>🏆 Global Attack Leaderboard (All Time)</h3>
+    <h3>🏆 Global Attack Leaderboard ({cs.summary.date_range.from} to {cs.summary.date_range.to})</h3>
     {cs.country_ranking.slice(0, 15).map((c: any, i: number) => (
       <div class="lb-row">
         <span class={`lb-rank ${i === 0 ? 'top1' : i === 1 ? 'top2' : i === 2 ? 'top3' : ''}`}>#{i+1}</span>
@@ -526,7 +527,7 @@ const statsData = JSON.stringify({ jsonDates, jsonSSH, jsonLogins, jsonIPs, json
 <div class="section-title">🔐 SSH & Credential Intelligence</div>
 <div class="charts-grid">
   <div class="chart-card wide">
-    <h3>🔌 SSH Connections — Last {reports.length} days</h3>
+    <h3>🔌 SSH Events — Last {reports.length} days</h3>
     <canvas id="chart-ssh"></canvas>
   </div>
 
@@ -596,7 +597,7 @@ const statsData = JSON.stringify({ jsonDates, jsonSSH, jsonLogins, jsonIPs, json
 
 <div class="powered">
   Data collected by <strong>HoneyAI</strong> on a Raspberry Pi 5 homelab ·
-  Updated daily at 22:30 UTC · Powered by <a href="https://honey-ai.dev" style="color:var(--green)">honey-ai.dev</a> ·
+  Updated daily · Powered by <a href="https://honey-ai.dev" style="color:var(--green)">honey-ai.dev</a> ·
   <a href="/reports" style="color:var(--green)">View daily reports →</a>
 </div>
 

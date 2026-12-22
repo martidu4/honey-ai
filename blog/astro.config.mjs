@@ -71,7 +71,8 @@ export default defineConfig({
     sitemap({
       filter: (page) =>
         !page.includes('/admin') &&
-        !page.includes('/api/'),
+        !page.includes('/api/') &&
+        !/\/(cpanel|login|phpmyadmin|wp-admin)\/$/.test(page), // decoys
     }),
   ],
 });

@@ -13,7 +13,7 @@ const BORING_PASSWORDS = new Set([
   '1qaz@wsx', 'qwe123', 'abc123', '123321', 'zxcvbn', 'azerty', 'telecom', 'admin1',
   'admin2', '000000', '111111', '222222', '333333', '123123', '1111', 'testing', 'test',
   'unknown', 'system', 'logins', 'login', 'manager', 'supervisor', 'cisco', 'fortinet',
-  'huawei', 'dlink', 'tplink', 'password123', 'pass123', '123pass', '<empty>'
+  'huawei', 'dlink', 'tplink', 'password123', 'pass123', '123pass', '<empty>', '(empty)', '(unidentified hash)'
 ]);
 
 const BORING_COMMANDS = new Set([
@@ -27,8 +27,8 @@ const passCount: Record<string, number> = {};
 for (const r of reports) {
   for (const pw of (r.data.funny_passwords || [])) {
     if (BORING_PASSWORDS.has(pw.toLowerCase().trim())) continue;
-    // Reports up to 2026-09-12 stored SSH password hashes, not passwords. They are
-    // not readable and not funny, so keep them out of the hall of shame.
+    // SSH passwords used to be logged as hashes. Any that slips through is not
+    // readable and not funny, so keep it out of the hall of shame.
     if (/^[0-9a-f]{16,}$/i.test(pw.trim())) continue;
     passCount[pw] = (passCount[pw] || 0) + 1;
   }

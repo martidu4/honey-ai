@@ -55,7 +55,7 @@ const serviceNames: Record<number, string> = {
 
 <BaseLayout
   title={`${formatDate(d.date)} — Honeypot Daily`}
-  description={`Honeypot report for ${formatDate(d.date)}: ${d.cowrie_connections} SSH connections, ${totalIPs} unique IPs, ${d.abuseipdb_reported} reported to AbuseIPDB.`}
+  description={`Honeypot report for ${formatDate(d.date)}: ${d.cowrie_connections} SSH events, ${totalIPs} unique IPs, ${d.abuseipdb_reported} reported to AbuseIPDB.`}
 >
   <div class="container">
     <div class="post-header">
@@ -68,9 +68,9 @@ const serviceNames: Record<number, string> = {
 
     <!-- STATS GRID -->
     <div class="stats-grid">
-      <div class="stat-card" data-tooltip="Total TCP connections received on the SSH service in the last 24h">
+      <div class="stat-card" data-tooltip="SSH events logged on this day (UTC): connections, logins and commands">
         <span class="val">{d.cowrie_connections.toLocaleString()}</span>
-        <span class="lbl">SSH Connections</span>
+        <span class="lbl">SSH Events</span>
       </div>
       <div class="stat-card" data-tooltip="Credential brute-force attempts — automated user/password combinations tried by attackers">
         <span class="val red">{d.cowrie_logins.toLocaleString()}</span>
@@ -232,11 +232,9 @@ const serviceNames: Record<number, string> = {
     <!-- THREAT INTEL REPORTING BANNER -->
     {d.abuseipdb_reported > 0 && (
       <pre class="terminal" set:html={`<span class="t-comment"># Automatic multi-platform threat intel reporting</span>
-<span class="t-prompt">$</span> <span class="t-cmd">honeypot-report.sh --since 24h</span>
-<span class="t-out">→ ${d.abuseipdb_reported} IPs → AbuseIPDB  (community confidence scores updated)</span>
-<span class="t-out">→ ${d.abuseipdb_reported} IPs → AlienVault OTX  (pulse indicators added)</span>
-<span class="t-out">→ ${d.abuseipdb_reported} IPs → Blocklist.de  (auto-ban list updated)</span>
-<span class="t-out">→ ${d.abuseipdb_reported} IPs → DShield/SANS  (global threat feed updated)</span>`}></pre>
+<span class="t-prompt">$</span> <span class="t-cmd">honeypot-report.sh</span>
+<span class="t-out">→ ${d.abuseipdb_reported} reports → AbuseIPDB</span>
+<span class="t-out">→ also sent to AlienVault OTX, Blocklist.de and DShield/SANS</span>`}></pre>
     )}
 
     <!-- 🍯 HONEYPOT FILES ACCESSED — what bait files attackers tried to read -->

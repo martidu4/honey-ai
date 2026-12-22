@@ -1,6 +1,7 @@
 ---
 import BaseLayout from '../layouts/BaseLayout.astro';
 import { getCollection } from 'astro:content';
+import countryStats from '../data/country-stats.json';
 
 const allReports = (await getCollection('reports'))
   .sort((a, b) => b.data.date.valueOf() - a.data.date.valueOf());
@@ -24,11 +25,8 @@ function slugFromDate(d: Date) {
 }
 
 const totalAttacks = allReports.reduce((s, r) => s + r.data.cowrie_connections + (r.data.opencanary_events ?? 0) + (r.data.galah_requests ?? 0), 0);
-// abuseipdb_reported es 0 en backfill — usamos cowrie_ips como proxy real (son las IPs únicas reportadas)
-const totalReported = allReports.reduce((s, r) => {
-  const reported = r.data.abuseipdb_reported ?? 0;
-  return s + (reported > 0 ? reported : (r.data.cowrie_ips ?? 0));
-}, 0);
+// Suma de informes diarios enviados a AbuseIPDB (una IP que vuelve otro día cuenta otra vez)
+const totalReported = allReports.reduce((s, r) => s + (r.data.abuseipdb_reported ?? 0), 0);
 const totalUniqueIPs = allReports.reduce((s, r) => s + (r.data.cowrie_ips ?? 0) + (r.data.opencanary_ips ?? 0) + (r.data.galah_ips ?? 0), 0);
 ---
 
@@ -40,7 +38,7 @@ const totalUniqueIPs = allReports.reduce((s, r) => s + (r.data.cowrie_ips ?? 0) 
       <h1>Daily Honeypot<br/>Threat Reports</h1>
       <p>
         Real attack data captured by HoneyAI and legacy honeypot decoys.
-        Every night at 22:00, a new report drops.
+        Every night, a new report drops.
       </p>
       <div class="hero-stats">
         <div class="stat-card">
@@ -52,11 +50,11 @@ const totalUniqueIPs = allReports.reduce((s, r) => s + (r.data.cowrie_ips ?? 0) 
           <span class="lbl">Total Attacks</span>
         </div>
         <div class="stat-card">
-          <span class="val yellow">{totalReported}</span>
-          <span class="lbl">IPs Reported</span>
+          <span class="val yellow">{totalReported.toLocaleString()}</span>
+          <span class="lbl">Reports sent</span>
         </div>
         <div class="stat-card">
-          <span class="val cyan">7</span>
+          <span class="val cyan">{countryStats.protocols.length}</span>
           <span class="lbl">Protocols</span>
         </div>
       </div>
@@ -81,15 +79,15 @@ const totalUniqueIPs = allReports.reduce((s, r) => s + (r.data.cowrie_ips ?? 0) 
           </div>
 
           <div class="stats-grid">
-            <div class="stat-card" data-tooltip="Total TCP connections to the SSH service in the last 24h">
+            <div class="stat-card" data-tooltip="SSH events logged on this day (UTC): connections, logins and commands">
               <span class="val">{latest.data.cowrie_connections.toLocaleString()}</span>
-              <span class="lbl">SSH Connections</span>
+              <span class="lbl">SSH Events</span>
             </div>
             <div class="stat-card" data-tooltip="Brute-force login attempts (user + password) logged by the SSH service">
               <span class="val red">{latest.data.cowrie_logins.toLocaleString()}</span>
               <span class="lbl">Login Attempts</span>
             </div>
-            <div class="stat-card" data-tooltip="Unique IPs attacking the SSH service. All automatically reported to AbuseIPDB">
+            <div class="stat-card" data-tooltip="Unique IPs attacking the SSH service">
               <span class="val">{latest.data.cowrie_ips}</span>
               <span class="lbl">Unique IPs (SSH)</span>
             </div>
@@ -113,9 +111,9 @@ const totalUniqueIPs = allReports.reduce((s, r) => s + (r.data.cowrie_ips ?? 0) 
                 <span class="lbl">Web Service IPs</span>
               </div>
             )}
-            <div class="stat-card" data-tooltip="IPs reported today to AbuseIPDB, AlienVault OTX, Blocklist.de and DShield/SANS to protect the global community">
+            <div class="stat-card" data-tooltip="Reports sent to AbuseIPDB on this day (UTC)">
               <span class="val">{latest.data.abuseipdb_reported}</span>
-              <span class="lbl">Reported (Multi-DB)</span>
+              <span class="lbl">Reports to AbuseIPDB</span>
             </div>
           </div>
 

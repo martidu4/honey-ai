@@ -1,37 +1,33 @@
 // IoC Feed API — /api/v1/ioc
-// Public endpoint for community threat intelligence
-// Data is populated by the Pi5 dashboard generator and synced to public/ioc-data.json
-import { readFileSync, existsSync } from 'fs';
+// Public endpoint for community threat intelligence.
+// honeypot-publish.sh copies the feed to public/ioc-data.json every night;
+// vercel.json (includeFiles) bundles that file with this function.
+import { readFileSync } from 'fs';
 import { join } from 'path';
+
+const FEED = {
+  feed: 'HoneyAI Threat Intelligence',
+  source: 'honey-ai.dev',
+  license: 'CC-BY-SA-4.0',
+};
 
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Content-Type', 'application/json');
   res.setHeader('Cache-Control', 's-maxage=1800, stale-while-revalidate=900');
 
-  // Try to read synced IoC data from public directory
-  const dataPath = join(process.cwd(), 'public', 'ioc-data.json');
-  
   try {
-    if (existsSync(dataPath)) {
-      const raw = readFileSync(dataPath, 'utf8');
-      const data = JSON.parse(raw);
-      return res.status(200).json(data);
-    }
-  } catch (err) {
-    // Fall through to fallback
+    // "dashboard" is a LAN-only address in the source file: not for the public feed
+    const { dashboard, ...data } = JSON.parse(readFileSync(join(process.cwd(), 'public', 'ioc-data.json'), 'utf8'));
+    if (Array.isArray(data.indicators)) return res.status(200).json({ ...data, ...FEED });
+  } catch {
+    // no file or not valid JSON: answer with the empty feed below
   }
 
-  // Fallback: return feed structure with metadata
   return res.status(200).json({
-    feed: 'OpenClaw Threat Intelligence',
-    version: '1.0',
-    generated: new Date().toISOString(),
-    source: 'honey-ai.dev',
-    license: 'CC-BY-SA-4.0',
-    description: 'Honeypot-sourced IoC feed — SSH brute force, HTTP scanners, multi-protocol traps. Updated every 30 minutes on the Pi5 collector.',
-    dashboard: 'http://localhost:9090 (LAN only)',
+    ...FEED,
+    generated: null,
     indicators: [],
-    note: 'IoC data is synced from the Pi5 collector. If empty, the sync may be in progress.'
+    note: 'No indicator data is available right now.',
   });
 }

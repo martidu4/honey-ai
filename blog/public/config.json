@@ -34,8 +34,8 @@
     "default_pass": "Adm1n@2026!"
   },
   "backup": {
-    "schedule": "0 4 * * *",
-    "destination": "/mnt/backup/superbackup/",
+    "schedule": "35 1 * * 6",
+    "destination": "/srv/archive/app-prod/",
     "retention_days": 14
   },
   "monitoring": {
