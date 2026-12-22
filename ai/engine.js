@@ -360,6 +360,221 @@ kubectl and docker commands return the usual column-aligned tables.`
 };
 
 
+// ── Tiny shell for the fingerprinting one-liners of bots ──────────────────────
+// `uname -m | awk '{printf $1}'`, `echo -e "\x6F\x6B"`, `cat /proc/mounts; /bin/busybox TOKEN`.
+// It only answers when it knows EVERY command of the line; otherwise null and the whole line
+// goes on to the plain static answers and the LLM, as before.
+const PROC_FILES = new Map([
+    ['/proc/cpuinfo', hostProfile.cpuinfo],
+    // Debian 12, same disks as `df` and `mount`
+    ['/proc/mounts', `sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0
+proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
+udev /dev devtmpfs rw,nosuid,relatime,size=4049004k,nr_inodes=1012251,mode=755,inode64 0 0
+devpts /dev/pts devpts rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=000 0 0
+tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime,size=815232k,mode=755,inode64 0 0
+/dev/sda1 / ext4 rw,relatime 0 0
+tmpfs /dev/shm tmpfs rw,nosuid,nodev,inode64 0 0
+tmpfs /run/lock tmpfs rw,nosuid,nodev,noexec,relatime,size=5120k,inode64 0 0
+cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate,memory_recursiveprot 0 0
+/dev/sda2 /var ext4 rw,relatime 0 0`],
+]);
+const BUSYBOX_APPLETS = new Set(('[ [[ addgroup adduser ar arch arp arping ash awk base64 basename bc blkid brctl bunzip2 bzcat bzip2 cal cat chgrp chmod chown chpasswd chroot chvt clear cmp cp cpio crond crontab cut date dc dd deallocvt df diff dirname dmesg dnsdomainname dos2unix du dumpkmap dumpleases echo ed egrep env expand expr factor fallocate false fatattr fdisk fgrep find findfs fold free freeramdisk fsfreeze fstrim ftpget ftpput getopt getty grep groups gunzip gzip halt head hexdump hostid hostname httpd hwclock i2cdetect i2cdump i2cget i2cset id ifconfig ifdown ifup init insmod inetd ionice ip ipcalc kill killall klogd last less link linux32 linux64 linuxrc ln loadfont loadkmap logger login logname logread losetup ls lsmod lsscsi lzcat lzma lzop md5sum mdev microcom mkdir mkdosfs mke2fs mkfifo mknod mkpasswd mkswap mktemp modinfo modprobe more mount mt mv nameif nbd-client nc netstat nl nologin nproc nsenter nslookup nuke od openvt partprobe passwd paste patch pidof pgrep ping ping6 pivot_root pkill poweroff printf ps pwd rdate readlink realpath reboot renice reset resume rev rm rmdir rmmod route rpm rpm2cpio run-init run-parts sed seq setkeycodes setpriv setsid sh sha1sum sha256sum sha3sum sha512sum shred shuf sleep sort ssl_client start-stop-daemon stat strings stty svc svok swapoff swapon su switch_root sync sysctl syslogd tac tail tar taskset tc tee telnet telnetd test tftp tftpd time timeout top touch tr traceroute traceroute6 true truncate ts tty ubirename udhcpc udhcpd uevent umount uname uncompress unexpand uniq unix2dos unlink unlzma unshare unxz unzip uptime usleep uudecode uuencode vconfig vi w watch watchdog wc wget which who whoami xargs xxd xz xzcat yes zcat').split(' '));
+// "shell", "system", "enable"… are how telnet bots leave a router menu for a real shell
+const SILENT_COMMANDS = new Set(['sh', 'bash', 'shell', 'system', 'linuxshell', 'enable']);
+// Answers of getStaticSSHResponse that do not depend on the directory or on file contents
+const CHAINABLE_COMMANDS = new Set(['cd', 'export', 'unset', 'whoami', 'id', 'w', 'uptime', 'ps', 'ifconfig', 'hostname', 'free', 'df', 'lscpu', 'top', 'mount', 'rm', 'wget', 'curl', 'if', 'then', 'fi', 'for', 'while', 'do', 'done']);
+
+const commandName = (word) => word.replace(/^(?:\/usr)?\/s?bin\/(?:\.\/)?/, '');
+
+function unameOutput(args) {
+    const { hostname, kernel, kernelVersion } = hostProfile;
+    const flags = args.filter((a) => /^-[a-z]+$/.test(a)).join('');
+    if (flags.includes('a')) return `Linux ${hostname} ${kernel} ${kernelVersion} x86_64 GNU/Linux`;
+    const fields = { s: 'Linux', n: hostname, r: kernel, v: kernelVersion, m: 'x86_64', p: 'unknown', i: 'unknown', o: 'GNU/Linux' };
+    return Object.keys(fields).filter((f) => (flags.replace(/-/g, '') || 's').includes(f)).map((f) => fields[f]).join(' ');
+}
+
+function echoOutput(args) {
+    let escapes = false;
+    let i = 0;
+    for (; i < args.length && /^-[neE]+$/.test(args[i]); i++) {
+        for (const f of args[i]) if (f !== 'n' && f !== '-') escapes = f === 'e';
+    }
+    const text = args.slice(i).join(' ');
+    if (!escapes) return text;
+    const named = { a: '\x07', b: '\b', e: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '\\': '\\' };
+    return text.replace(/\\(?:x([0-9a-f]{1,2})|(0[0-7]{0,3}|[1-7][0-7]{0,2})|([abefnrtv\\]))/gi, (all, hex, oct, name) => {
+        if (hex) return String.fromCharCode(parseInt(hex, 16));
+        if (oct) return String.fromCharCode(parseInt(oct, 8) & 255);
+        return named[name] ?? all;
+    });
+}
+
+// Attacker-supplied regex: short, no groups, one repetition at most, so it cannot backtrack for long.
+function filterRegex(pattern, flags = '') {
+    if (pattern === null || pattern.length > 64 || /[(){}\\]|\[[:.=[]/.test(pattern) || (pattern.match(/[*+?]/g) || []).length > 1) return null;
+    try { return new RegExp(pattern, flags); } catch (_) { return null; }
+}
+
+// Pipe filters: output text, or null when the option or program is not supported.
+function runFilter([name, ...args], text) {
+    const lines = text === '' ? [] : text.split('\n');
+    const prog = commandName(name);
+
+    if (prog === 'grep' || prog === 'egrep') {
+        let flags = '';
+        let max = Infinity;
+        let pattern = null;
+        for (let i = 0; i < args.length; i++) {
+            const m = args[i].match(/^-([EFchiosvwq]*)(?:m(\d*)|e(.*))?$/);
+            if (!m) {
+                if (pattern !== null) return null;
+                pattern = args[i];
+                continue;
+            }
+            flags += m[1];
+            if (m[2] !== undefined) max = Number(m[2] || args[++i]);
+            if (m[3] !== undefined) pattern = m[3] || args[++i] || null;
+        }
+        if (prog === 'grep' && !flags.includes('E') && /[+?|]/.test(pattern || '')) return null; // literal in basic regex
+        const re = filterRegex(pattern, flags.includes('i') ? 'gi' : 'g');
+        if (!re || flags.includes('F') || flags.includes('w')) return null;
+        const hits = lines.filter((l) => (l.search(re) !== -1) !== flags.includes('v')).slice(0, max);
+        if (flags.includes('q')) return '';
+        if (flags.includes('c')) return String(hits.length);
+        return (flags.includes('o') ? hits.flatMap((l) => l.match(re) || []).filter(Boolean) : hits).join('\n');
+    }
+    if (prog === 'awk') {
+        let sep = null;
+        if (args[0]?.startsWith('-F')) sep = args.shift().slice(2) || args.shift();
+        const m = args.length === 1 && args[0].match(/^\s*(?:F?NR\s*==\s*(\d+)|\/([^/]*)\/)?\s*\{\s*printf?\b([^;{}]*)(?:;\s*(?:exit\s*;?)?\s*)?\}\s*$/);
+        if (!m || (sep !== null && !/^(?:.|[\w :,]+)$/.test(sep || ''))) return null;
+        if (sep === ' ') sep = null;
+        const re = m[2] === undefined ? null : filterRegex(m[2]);
+        const items = m[3].match(/\$(?:\d+|NF)|"[^"\\%]*"|,|\S/g) || ['$0'];
+        if ((m[2] !== undefined && !re) || items.some((it) => !/^(?:\$(?:\d+|NF)|".*"|,)$/.test(it))) return null;
+        return lines
+            .filter((l, i) => (!m[1] || i + 1 === Number(m[1])) && (!re || re.test(l)))
+            .map((l) => {
+                const f = sep ? l.split(sep) : l.trim().split(/\s+/);
+                return items.map((it) => {
+                    if (it === ',') return ' ';
+                    if (it[0] === '"') return it.slice(1, -1);
+                    if (it === '$0') return l;
+                    return (it === '$NF' ? f[f.length - 1] : f[it.slice(1) - 1]) || '';
+                }).join('');
+            }).join(/\bprintf\b/.test(args[0]) ? '' : '\n');
+    }
+    if (prog === 'cut') {
+        const opt = {};
+        for (const o of args.join('\n').match(/-[dfc]\n?[^\n]+/g) || []) opt[o[1]] = o.slice(2).replace('\n', '');
+        const m = (opt.f || opt.c || '').match(/^(\d*)(-?)(\d*)$/);
+        const sep = opt.c ? '' : (opt.d ?? '\t');
+        if (!m || (!m[1] && !m[3]) || sep.length > 1) return null;
+        const from = Number(m[1] || 1) - 1;
+        const to = m[2] ? Number(m[3] || Infinity) : from + 1;
+        return lines.map((l) => (l.includes(sep) ? l.split(sep).slice(from, to).join(sep) : l)).join('\n');
+    }
+    if (prog === 'head' || prog === 'tail') {
+        const m = args.join('').match(/^(?:-n?(\d+))?$/);
+        if (!m) return null;
+        const n = Number(m[1] || 10);
+        return (prog === 'head' ? lines.slice(0, n) : lines.slice(Math.max(0, lines.length - n))).join('\n');
+    }
+    if (prog === 'wc' && args.join('') === '-l') return String(lines.length);
+    if (prog === 'sed' && args.length === 1) {
+        let out = lines;
+        for (const step of args[0].split(';')) {
+            const m = step.match(/^\s*s\/([^/]+)\/([^/&\\]*)\/(g?)\s*$/);
+            const re = m && filterRegex(m[1], m[3]);
+            if (!re || /[+?|]/.test(m[1])) return null;
+            out = out.map((l) => l.replace(re, () => m[2]));
+        }
+        return out.join('\n');
+    }
+    return null;
+}
+
+function runShellCommand(words) {
+    if (words.length === 0) return ''; // `>/tmp/.x`
+    const name = commandName(words[0]);
+    const args = words.slice(1);
+    if (name === 'busybox' && args.length > 0) {
+        return BUSYBOX_APPLETS.has(args[0]) ? runShellCommand(args) : `${args[0]}: applet not found`;
+    }
+    if (SILENT_COMMANDS.has(name)) return args.length === 0 ? '' : null;
+    if (name === 'nproc') return String(hostProfile.cpuCount);
+    if (name === 'uname') return unameOutput(args);
+    if (name === 'echo') return echoOutput(args);
+    if (name === 'cat') return (args.length === 1 && PROC_FILES.get(args[0])) || null;
+    if ((name === 'grep' || name === 'egrep') && PROC_FILES.has(args[args.length - 1])) {
+        return runFilter(words.slice(0, -1), PROC_FILES.get(args[args.length - 1]));
+    }
+    return CHAINABLE_COMMANDS.has(name) ? getStaticSSHResponse([name, ...args].join(' ')) : null;
+}
+
+// One token per match. No $, `, (, {, <, & or #: those need a real shell, and then the answer is null.
+const SHELL_TOKEN_RE = /([ \t]+)|(\|\||&&|[|;\n])|((?<![^\s;|&])[12&])?>>?(?:&[12]|[ \t]*[^\s;|&<>'"$`()]+)|'([^']*)'|"((?:[^"\\$`]|\\[^])*)"|\\([^])|([^\s;|&<>'"\\$`(){}#]+)/y;
+
+function runShellLine(line) {
+    const out = [];
+    let ok = true;      // exit status of the last command that ran
+    let op = ';';       // operator before the current pipeline
+    let text = null;    // output of the previous command in the pipe
+    let words = [];
+    let word = null;
+    let quiet = false;  // stdout redirected
+
+    // Runs the command read so far; false = unknown command
+    const endCommand = (next) => {
+        if (word !== null) words.push(word);
+        const skip = (op === '&&' && !ok) || (op === '||' && ok);
+        const empty = words.length === 0 && !quiet;
+        if (empty && (next === '|' || text !== null)) return false;
+        let result = '';
+        if (!empty) {
+            if (!skip) result = text === null ? runShellCommand(words) : runFilter(words, text);
+            if (result === null) return false;
+            if (quiet) result = '';
+        }
+        const isGrep = /^e?grep$/.test(commandName(words[0] || ''));
+        words = [];
+        word = null;
+        quiet = false;
+        if (next === '|') {
+            text = result;
+            return true;
+        }
+        text = null;
+        if (!empty && !skip) {
+            ok = !(isGrep && result === '') && !/: applet not found$/.test(result);
+            if (result !== '') out.push(result);
+        }
+        if (!empty || next !== '\n') op = next;
+        return true;
+    };
+
+    SHELL_TOKEN_RE.lastIndex = 0;
+    while (SHELL_TOKEN_RE.lastIndex < line.length) {
+        const m = SHELL_TOKEN_RE.exec(line);
+        if (!m) return null;
+        const [token, space, operator, , single, double, escaped, plain] = m;
+        if (space) {
+            if (word !== null) words.push(word);
+            word = null;
+        } else if (operator) {
+            if (!endCommand(operator)) return null;
+        } else if (single !== undefined || double !== undefined || escaped !== undefined || plain !== undefined) {
+            word = (word ?? '') + (single ?? escaped ?? plain ?? double.replace(/\\(["\\$`])/g, '$1'));
+        } else {
+            if (word !== null) words.push(word);
+            word = null;
+            if (token[0] !== '2' && !/&[12]$/.test(token)) quiet = true;
+        }
+    }
+    return endCommand(';') ? out.join('\n') : null;
+}
+
 // ── ponytail: Static SSH responses — covers 90%+ of attacker commands, 0% CPU ──
 function getStaticSSHResponse(input) {
     if (!input) return null;
@@ -384,8 +599,7 @@ function getStaticSSHResponse(input) {
     if (base === 'id' || lower === 'id;') return 'uid=0(root) gid=0(root) groups=0(root)';
 
     // uname variants
-    if (lower === 'uname' || lower === 'uname -s') return 'Linux';
-    if (lower.startsWith('uname')) return `Linux ${hostProfile.hostname} ${hostProfile.kernel} ${hostProfile.kernelVersion} x86_64 GNU/Linux`;
+    if (lower.startsWith('uname')) return unameOutput(lower.split(/[|;&>\n]/)[0].split(/\s+/).slice(1));
 
     // pwd
     if (base === 'pwd') return '/root';
@@ -436,7 +650,7 @@ function getStaticSSHResponse(input) {
     if (base === 'df') return 'Filesystem     1K-blocks    Used Available Use% Mounted on\n/dev/sda1       41284928 8234512  31003284  22% /\ntmpfs            4076152       0   4076152   0% /dev/shm\n/dev/sda2       10240000 3456789   6783211  34% /var';
 
     // lscpu
-    if (base === 'lscpu') return 'Architecture:                    x86_64\nCPU(s):                          4\nModel name:                      Intel(R) Xeon(R) CPU E5-2686 v4 @ 2.30GHz\nThread(s) per core:              1\nCore(s) per socket:              4';
+    if (base === 'lscpu') return hostProfile.lscpu;
 
     // top (static snapshot)
     if (base === 'top') return `top - ${new Date().toTimeString().slice(0, 8)} up ${Math.floor(hostProfile.uptimeSeconds() / 86400)} days, ${Math.floor((hostProfile.uptimeSeconds() % 86400) / 3600)}:${String(Math.floor((hostProfile.uptimeSeconds() % 3600) / 60)).padStart(2, '0')},  1 user,  load average: 0.08, 0.03, 0.01\nTasks: 112 total,   1 running, 111 sleeping,   0 stopped,   0 zombie\n%Cpu(s):  2.1 us,  0.8 sy,  0.0 ni, 96.9 id,  0.1 wa,  0.0 hi,  0.1 si\nMiB Mem :   7961.2 total,   4418.3 free,   1216.4 used,   2326.5 buff/cache\n  PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND\n  512 root      20   0  457832  12456   8234 S   1.3   0.2   2:14.56 apache2\n  890 mysql     20   0 1254632  89012  12345 S   0.7   1.1   8:42.13 mysqld`;
@@ -553,7 +767,7 @@ async function generate({ protocol = 'http', attackerInput, context = {} }) {
             return staticResp;
         }
         // Try SSH static responses too — IoT botnets send Linux commands over Telnet
-        const sshResp = getStaticSSHResponse(shellCmd);
+        const sshResp = runShellLine(shellCmd) ?? getStaticSSHResponse(shellCmd);
         if (sshResp !== null) {
             return sshResp;
         }
@@ -567,7 +781,7 @@ async function generate({ protocol = 'http', attackerInput, context = {} }) {
 
     // 1.5.1. Static SSH command interception — ponytail: 90% of commands answered with 0% CPU
     if (protocol === 'ssh') {
-        const staticResp = getStaticSSHResponse(shellCmd);
+        const staticResp = runShellLine(shellCmd) ?? getStaticSSHResponse(shellCmd);
         if (staticResp !== null) {
             return staticResp;
         }
@@ -1213,7 +1427,6 @@ clock offset is 1.24 msec, root delay is 24.11 msec`,
   ARP type: ARPA, ARP Timeout 04:00:00
   Last input 00:00:01, output 00:00:00, output hang never
   Last clearing of "show interface" counters never`,
-    'enable': 'Password: \r\nRouter#',
     'exit': 'Connection closed by foreign host.'
 });
 

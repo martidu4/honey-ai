@@ -45,11 +45,6 @@
     "response": "x86_64"
   },
   {
-    "trigger": "uname",
-    "type": "prefix",
-    "response": "Linux ${hostname} 6.1.0-18-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.1.76-1 (2024-02-01) x86_64 GNU/Linux"
-  },
-  {
     "trigger": "hostname",
     "type": "exact",
     "response": "${hostname}"
@@ -108,11 +103,6 @@
     "trigger": "df -h",
     "type": "exact",
     "response": "Filesystem      Size  Used Avail Use% Mounted on\n/dev/sda1        40G  7.9G   30G  22% /\ntmpfs           3.9G     0  3.9G   0% /dev/shm\n/dev/sda2       9.8G  3.3G  6.5G  34% /var"
-  },
-  {
-    "trigger": "lscpu",
-    "type": "exact",
-    "response": "Architecture:                    x86_64\nCPU(s):                          4\nModel name:                      Intel(R) Xeon(R) CPU E5-2686 v4 @ 2.30GHz\nThread(s) per core:              1\nCore(s) per socket:              4\nSocket(s):                       1\nVendor ID:                       GenuineIntel\nCPU MHz:                         2300.000\nBogoMIPS:                        4600.00"
   },
   {
     "trigger": "top",
@@ -253,11 +243,6 @@
     "trigger": "cat /proc/meminfo",
     "type": "exact",
     "response": "MemTotal:        8152304 kB\nMemFree:         4523180 kB\nMemAvailable:    6587324 kB\nBuffers:          312456 kB\nCached:          2071056 kB\nSwapCached:            0 kB\nActive:          2834560 kB\nInactive:        1024512 kB\nSwapTotal:       2097148 kB\nSwapFree:        2097148 kB"
-  },
-  {
-    "trigger": "cat /proc/cpuinfo",
-    "type": "exact",
-    "response": "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 79\nmodel name\t: Intel(R) Xeon(R) CPU E5-2686 v4 @ 2.30GHz\nstepping\t: 1\ncpu MHz\t\t: 2300.000\ncache size\t: 46080 KB\nphysical id\t: 0\nsiblings\t: 4\ncore id\t\t: 0\ncpu cores\t: 4\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx rdtscp lm constant_tsc rep_good nopl xtopology cpuid pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm invpcid_single pti fsgsbase bmi1 avx2 smep bmi2 erms invpcid xsaveopt\nbogomips\t: 4600.00"
   },
   {
     "trigger": "locate",

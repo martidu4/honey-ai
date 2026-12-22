@@ -502,7 +502,8 @@ function startServer(proto, port) {
                         formatted += '\n';
                     }
                     formatted = formatted.replace(/\n/g, '\r\n');
-                    const lines = formatted.split('\r\n');
+                    // A silent telnet command ("sh", "enable") prints nothing, not a blank line
+                    const lines = proto.key === 'telnet' && response === '' ? [] : formatted.split('\r\n');
 
                     for (let i = 0; i < lines.length - 1; i++) {
                         if (socket.destroyed || !socket.writable) break;
@@ -1327,7 +1328,12 @@ function startServer(proto, port) {
             // Extract complete lines
             let newlineIdx;
             while ((newlineIdx = lineBuffer.indexOf('\n')) !== -1) {
-                const line = lineBuffer.slice(0, newlineIdx).replace(/\r$/, '');
+                let line = lineBuffer.slice(0, newlineIdx).replace(/\r$/, '');
+                if (proto.key === 'telnet') { // bots end lines with "\0\r\n" or "\r\0\n"; a loop, /[\r\0]+$/ is quadratic
+                    let end = line.length;
+                    while (end > 0 && (line[end - 1] === '\0' || line[end - 1] === '\r')) end--;
+                    line = line.slice(0, end);
+                }
                 lineBuffer = lineBuffer.slice(newlineIdx + 1);
 
                 if (redisFirst && line.trim().length > 0) {
