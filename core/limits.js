@@ -106,4 +106,9 @@ function eventBudget(ip, protocol, port) {
     };
 }
 
-module.exports = { acquire, eventBudget, isLocal, MAX_CONN_PER_IP, MAX_EVENTS_PER_CONN, MAX_EVENTS_PER_IP_MIN };
+// Cliente que manda y no lee: corta en cuanto lo pendiente de enviar pasa de max.
+function guardWrites(socket, max = 256 * 1024) {
+    socket.on('data', () => { if (socket.writableLength > max) socket.destroy(); });
+}
+
+module.exports = { guardWrites, acquire, eventBudget, isLocal, MAX_CONN_PER_IP, MAX_EVENTS_PER_CONN, MAX_EVENTS_PER_IP_MIN };

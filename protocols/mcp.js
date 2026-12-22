@@ -443,6 +443,12 @@ function start(customPort) {
         logger.info(`MCP decoy server listening on :${port}`, { protocol: 'mcp' });
     });
     server.maxConnections = MAX_CONNECTIONS;
+    server.on('connection', (socket) => {
+        const release = limits.acquire((socket.remoteAddress || '').replace(/^::ffff:/, ''), 'mcp');
+        if (!release) return socket.destroy();
+        socket.on('close', release);
+    });
+    server.on('request', (req) => { if ((req.socket._nreq = (req.socket._nreq || 0) + 1) > 100) req.socket.destroy(); });
 }
 
 function stop() {

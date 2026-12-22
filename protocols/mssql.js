@@ -33,6 +33,7 @@ function start(customPort) {
     const port = customPort || cfg.port || 1433;
 
     server = net.createServer((socket) => {
+        limits.guardWrites(socket);
         const rawIp = socket.remoteAddress || 'unknown';
         const ip = rawIp.replace(/^::ffff:/, '');
 

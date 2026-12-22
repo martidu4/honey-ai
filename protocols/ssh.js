@@ -621,6 +621,7 @@ function startInteractiveSSH(cfg) {
             if (n > 0) sshConcByIP.set(concKey, n); else sshConcByIP.delete(concKey);
         });
         socket.setTimeout(SSH_HANDSHAKE_TIMEOUT_MS, () => socket.destroy());
+        limits.guardWrites(socket, 1024 * 1024);
         sshd.injectSocket(socket);
     });
     srv.maxConnections = 500;
@@ -871,7 +872,7 @@ function parseFSCommand(cmd, sessionState) {
     }
 
     if (primary === 'echo') {
-        const matchRedirect = cmd.match(/(.+?)\s*(>>|>)\s*(.+)/);
+        const matchRedirect = cmd.match(/^([^>]+)(>>?)(.+)/);
         if (matchRedirect) {
             let content = matchRedirect[1].trim();
             if (content.toLowerCase().startsWith('echo')) {

@@ -226,6 +226,7 @@ function startServer(proto, port) {
         return startRdpServer(proto, port);
     }
     const srv = net.createServer((socket) => {
+        limits.guardWrites(socket);
         const rawIp = socket.remoteAddress || 'unknown';
         const ip    = rawIp.replace(/^::ffff:/, '');
 
@@ -1038,6 +1039,7 @@ function startServer(proto, port) {
                             if (packet.length >= 1 && packet[0] === 0x03) {
                                 const query = packet.slice(1).toString('utf8').trim();
                                 const queryLower = query.toLowerCase();
+                                const queryHead = queryLower.substring(0, 1024);
                                 if (logCapped({
                                     protocol: 'mysql',
                                     ip,
@@ -1099,7 +1101,7 @@ function startServer(proto, port) {
                                     socket.write(makeSingleResult('@@version_comment', 'Debian', seq));
                                     continue;
                                 }
-                                if (queryLower.match(/select\s+@@version\b/) || queryLower === 'select version()') {
+                                if (queryHead.match(/select\s+@@version\b/) || queryLower === 'select version()') {
                                     socket.write(makeSingleResult('@@version', '8.0.36', seq));
                                     continue;
                                 }
@@ -1140,15 +1142,15 @@ function startServer(proto, port) {
                                 const isSuspicious = queryLower.startsWith('show databases') ||
                                     queryLower.startsWith('show tables') ||
                                     queryLower.startsWith('show schemas') ||
-                                    queryLower.match(/select\s+\*\s+from/) ||
-                                    queryLower.match(/select\s+.*from\s+(mysql|information_schema|performance_schema)/) ||
+                                    queryHead.match(/select\s+\*\s+from/) ||
+                                    queryHead.match(/select\s+.*from\s+(mysql|information_schema|performance_schema)/) ||
                                     queryLower.includes('information_schema') ||
                                     queryLower.includes('load data') ||
                                     queryLower.includes('into outfile') ||
                                     queryLower.includes('into dumpfile') ||
                                     queryLower.includes('union') ||
-                                    queryLower.match(/select\s+.*password/) ||
-                                    queryLower.match(/select\s+.*from\s+/);
+                                    queryHead.match(/select\s+.*password/) ||
+                                    queryHead.match(/select\s+.*from\s+/);
 
                                 if (isSuspicious && mysqlExfilActive >= MAX_MYSQL_EXFIL) {
                                     // Exfil slots full: plain ER_NOT_ALLOWED_COMMAND, session continues
@@ -1404,6 +1406,7 @@ function startServer(proto, port) {
 
 function startVncServer(proto, port) {
     const srv = net.createServer((socket) => {
+        limits.guardWrites(socket);
         const rawIp = socket.remoteAddress || 'unknown';
         const ip    = rawIp.replace(/^::ffff:/, '');
 
@@ -1586,6 +1589,7 @@ function startVncServer(proto, port) {
 
 function startRdpServer(proto, port) {
     const srv = net.createServer((socket) => {
+        limits.guardWrites(socket);
         const rawIp = socket.remoteAddress || 'unknown';
         const ip    = rawIp.replace(/^::ffff:/, '');
 
