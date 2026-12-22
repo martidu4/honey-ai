@@ -7,6 +7,7 @@ import os
 import sys
 import json
 import re
+import hashlib
 from datetime import datetime, timedelta
 from collections import Counter
 
@@ -34,7 +35,7 @@ CVE_MAP = {
 
 # Attacker-controlled strings end up in the LLM prompt and on the public blog:
 # strip HTML-significant and control characters so nothing can render as markup.
-_UNSAFE_CHARS = re.compile(r'[<>"\'&\x00-\x1f\x7f]')
+_UNSAFE_CHARS = re.compile(r'[<>"\'&\x00-\x1f\x7f-\x9f\u2028\u2029]')
 
 def clean(value):
     return _UNSAFE_CHARS.sub('', str(value))
@@ -42,21 +43,50 @@ def clean(value):
 # An HTTP request line sent to Redis (not Redis' own GET): 'GET /path HTTP/1.1'
 _HTTP_REQUEST = re.compile(r'(GET|POST|PUT|HEAD|DELETE|OPTIONS|PATCH|CONNECT|TRACE) \S+ HTTP/')
 
+MAX_LINE = 64 * 1024
+
+def valid_event(line):
+    """The event if the line is a JSON object with text ip and timestamp, else None."""
+    try:
+        e = json.loads(line)
+        if not (isinstance(e, dict) and isinstance(e.get('ip'), str) and isinstance(e.get('timestamp'), str)):
+            return None
+        if not isinstance(e.get('protocol', ''), str):
+            return None
+        json.dumps(e, ensure_ascii=False).encode('utf-8')  # fails on a lone surrogate
+        return e
+    except (ValueError, RecursionError):
+        return None
+
 def load_events(events_path):
     if not os.path.exists(events_path):
         return []
-    
+
     events = []
-    with open(events_path, 'r', encoding='utf-8', errors='ignore') as f:
-        for line in f:
-            line = line.strip()
+    with open(events_path, 'rb') as f:
+        while True:
+            line = f.readline(MAX_LINE + 1)
             if not line:
+                break
+            if len(line) > MAX_LINE:
+                while line and not line.endswith(b'\n'):
+                    line = f.readline(MAX_LINE)
                 continue
-            try:
-                events.append(json.loads(line))
-            except:
-                pass
+            e = valid_event(line.decode('utf-8', errors='ignore'))
+            if e is not None:
+                events.append(e)
     return events
+
+# The log keeps sha256(password)[:16]; common-passwords.txt turns the known ones back
+def load_password_dictionary():
+    words = ['']
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'common-passwords.txt')
+    try:
+        with open(path, encoding='utf-8', errors='ignore') as f:
+            words += [line.rstrip('\r\n') for line in f]
+    except OSError:
+        print(f"WARNING: {path} not readable, passwords stay unidentified", file=sys.stderr)
+    return {hashlib.sha256(w.encode()).hexdigest()[:16]: w or '(empty)' for w in words}
 
 def filter_last_24h(events):
     now = datetime.utcnow()
@@ -115,6 +145,34 @@ def main():
     else:
         events = filter_last_24h(all_events)
     
+    # OPSEC: passwords, commands, paths, agents, users and communities end up on a public page, so an attacker who
+    # guesses a real internal identifier must never see it confirmed back there.
+    # The terms themselves are deployment-specific and must NOT live in this repo:
+    # put one per line in .opsec-terms next to this script (gitignored), or set
+    # OPSEC_FILTER_TERMS=term1,term2. Private ranges are always filtered.
+    internal_terms = tuple(
+        t.strip().lower()
+        for t in os.environ.get('OPSEC_FILTER_TERMS', '').split(',')
+        if t.strip()
+    )
+    terms_file = os.environ.get(
+        'OPSEC_TERMS_FILE',
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), '.opsec-terms'),
+    )
+    if os.path.isfile(terms_file):
+        with open(terms_file) as fh:
+            internal_terms += tuple(
+                line.strip().lower() for line in fh
+                if line.strip() and not line.startswith('#')
+            )
+
+    def leaks_internal(s):
+        low = str(s).lower()
+        return any(t in low for t in internal_terms) or '192.168.' in low
+
+    dictionary = load_password_dictionary()
+    passwords_unidentified = 0
+
     # ── Basic Counters ──────────────────────────────────────────────────────
     ssh_connections = 0
     ssh_logins = 0
@@ -144,6 +202,7 @@ def main():
     path_ips = {}
     
     all_ips = []
+    all_unique_ips = set()
     
     # Operation Spine (Backfire scans)
     backfire_scans = 0
@@ -170,7 +229,7 @@ def main():
     
     for e in events:
         proto = e.get('protocol')
-        ip = e.get('ip')
+        ip = clean(e.get('ip'))
         ts = e.get('timestamp', '')
         # Format HH:MM for recent lists
         time_str = ts[11:16] if len(ts) > 16 else ts
@@ -189,6 +248,7 @@ def main():
             all_ips.append(ip)
         if proto:
             all_protos.append(proto)
+        all_unique_ips.add(ip)
 
         # Handle event_type-based events (prompt injection / identity leak)
         event_type = e.get('event_type', '')
@@ -201,8 +261,15 @@ def main():
         
         if proto != 'ssh':
             p_clear = e.get('password')
+            p_hash = e.get('password_hash')
             if p_clear and p_clear != '(key)':
                 other_passwords.append(clean(p_clear))
+            elif p_hash:
+                known = dictionary.get(str(p_hash))
+                if known is None:
+                    passwords_unidentified += 1
+                else:
+                    other_passwords.append(clean(known))
 
         if proto == 'ssh':
             ssh_connections += 1
@@ -214,29 +281,31 @@ def main():
                 ssh_logins += 1
                 u = clean(e.get('username', ''))
                 p = e.get('password')
-                if p is not None:
-                    p = clean(p)
                 p_hash = e.get('password_hash')
-                if p_hash:
-                    p_hash = clean(p_hash)
                 auth_method = clean(e.get('auth_method', 'password'))
-                
-                if p is not None:
-                    if p and p != '(key)':
-                        ssh_passwords.append(p)
-                    ssh_credentials_list.append(f"{u}:{p}")
+
+                if p is None and auth_method not in ('password', 'keyboard-interactive'):
+                    ssh_credentials_list.append(f"{u}:({auth_method})")
                 else:
-                    if auth_method in ('password', 'keyboard-interactive'):
-                        p_disp = p_hash if p_hash else '***'
-                        ssh_passwords.append(p_disp)
+                    if p is None and p_hash:
+                        p = dictionary.get(str(p_hash))
+                        # Very common in brute force: the user name as its own password
+                        name = str(e.get('username') or '')
+                        if p is None and hashlib.sha256(name.encode()).hexdigest()[:16] == p_hash:
+                            p = name
+                    if p is None:
+                        passwords_unidentified += 1
+                        ssh_credentials_list.append(f"{u}:(unidentified)")
                     else:
-                        p_disp = f"({auth_method})"
-                    ssh_credentials_list.append(f"{u}:{p_disp}")
-            
+                        p = clean(p)
+                        if p and p != '(key)':
+                            ssh_passwords.append(p)
+                        ssh_credentials_list.append(f"{u}:{p}")
+
             # Commands executed
             if 'command' in e:
                 cmd = clean(e.get('command') or '')
-                if cmd:
+                if cmd and not leaks_internal(cmd):
                     ssh_commands.append(cmd)
                     tty_counts[cmd] += 1
                     tty_commands.append({"cmd": cmd, "ip": ip, "time": time_str})
@@ -250,7 +319,7 @@ def main():
             galah_ips.add(ip)
             
             path = clean(e.get('path') or '')
-            if path:
+            if path and not leaks_internal(path):
                 galah_paths.append(path)
                 path_counts[path] += 1
                 path_ips.setdefault(path, set()).add(ip)
@@ -269,18 +338,20 @@ def main():
                         break
                         
             agent = clean(e.get('user_agent') or '')
-            if agent:
+            if agent and not leaks_internal(agent):
                 galah_agents.append(agent)
                 
         elif proto == 'backfire':
             backfire_scans += 1
             backfire_ips.add(ip)
-            open_ports = e.get('open_ports', [])
+            open_ports = e.get('open_ports')
+            open_ports = [p for p in open_ports if isinstance(p, int)] if isinstance(open_ports, list) else []
             for port in open_ports:
                 backfire_ports_tally[port] += 1
+            rdns = clean(e.get('reverse_dns') or '')
             backfire_targets.append({
                 "ip": ip,
-                "rdns": clean(e.get('reverse_dns') or ''),
+                "rdns": rdns if not leaks_internal(rdns) else '',
                 "ports": open_ports,
                 "time": time_str
             })
@@ -302,10 +373,9 @@ def main():
             oc_ips.add(ip)
             tool = clean(e.get('tool_name') or '')
             method = clean(e.get('method') or '')
-            if tool:
-                mcp_tools_called.append(tool)
-            elif method:
-                mcp_tools_called.append(method)
+            name = tool or method
+            if name and not leaks_internal(name):
+                mcp_tools_called.append(name)
 
         elif proto == 'mssql':
             mssql_events += 1
@@ -313,7 +383,7 @@ def main():
             oc_events += 1
             oc_ips.add(ip)
             user = clean(e.get('username') or '')
-            if user:
+            if user and not leaks_internal(user):
                 mssql_credentials.append(user)
 
         elif proto == 'snmp':
@@ -322,15 +392,15 @@ def main():
             oc_events += 1
             oc_ips.add(ip)
             community = clean(e.get('community') or '')
-            if community:
+            if community and not leaks_internal(community):
                 snmp_communities.append(community)
 
         elif proto == 'portscan':
             portscan_events += 1
             portscan_ips.add(ip)
             dpt = e.get('dst_port')
-            if dpt:
-                portscan_ports[int(dpt)] += 1
+            if isinstance(dpt, int) and dpt:
+                portscan_ports[dpt] += 1
                     
     # Helpers for top lists
     def get_top_items(items, limit=5):
@@ -341,34 +411,9 @@ def main():
         counts = Counter(items)
         return [{"cred": item, "count": count} for item, count in counts.most_common(limit)]
 
-    # OPSEC: passwords and commands below end up on a public page, so an attacker who
-    # guesses a real internal identifier must never see it confirmed back there.
-    # The terms themselves are deployment-specific and must NOT live in this repo:
-    # put one per line in .opsec-terms next to this script (gitignored), or set
-    # OPSEC_FILTER_TERMS=term1,term2. Private ranges are always filtered.
-    internal_terms = tuple(
-        t.strip().lower()
-        for t in os.environ.get('OPSEC_FILTER_TERMS', '').split(',')
-        if t.strip()
-    )
-    terms_file = os.environ.get(
-        'OPSEC_TERMS_FILE',
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), '.opsec-terms'),
-    )
-    if os.path.isfile(terms_file):
-        with open(terms_file) as fh:
-            internal_terms += tuple(
-                line.strip().lower() for line in fh
-                if line.strip() and not line.startswith('#')
-            )
-
-    def leaks_internal(s):
-        low = str(s).lower()
-        return any(t in low for t in internal_terms) or '192.168.' in low
-
+    # OPSEC: a tried password can be an internal name (the dictionary translates it back)
     ssh_passwords = [p for p in ssh_passwords if not leaks_internal(p)]
     other_passwords = [p for p in other_passwords if not leaks_internal(p)]
-    ssh_commands = [c for c in ssh_commands if not leaks_internal(c)]
     ssh_credentials_list = [c for c in ssh_credentials_list if not leaks_internal(c)]
 
     top_ips = get_top_items(all_ips, 30) # get up to 30 for dashboard
@@ -386,7 +431,7 @@ def main():
         '1qaz@wsx', 'qwe123', 'abc123', '123321', 'zxcvbn', 'azerty', 'telecom', 'admin1',
         'admin2', '000000', '111111', '222222', '333333', '123123', '1111', 'testing', 'test',
         'unknown', 'system', 'logins', 'login', 'manager', 'supervisor', 'cisco', 'fortinet',
-        'huawei', 'dlink', 'tplink', 'password123', 'pass123', '123pass'
+        'huawei', 'dlink', 'tplink', 'password123', 'pass123', '123pass', '(empty)'
     }
     funny_passwords = [p for p in set(all_passwords) if p.lower() not in boring_pws and not p.isdigit() and 4 < len(p) < 30]
     # Sort candidates by complexity
@@ -455,6 +500,8 @@ def main():
         "top_ips": top_ips[:5],
         "top_commands": top_commands,
         "top_passwords": top_passwords,
+        "passwords_unidentified": passwords_unidentified,
+        "unique_ips": len(all_unique_ips),
         "funny_passwords": funny_pass,
         "funny_commands": funny_cmds,
         "honeypot_files_accessed": files_acc,

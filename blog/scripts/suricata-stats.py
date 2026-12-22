@@ -5,7 +5,7 @@ Outputs: alerts|unique_ips|top_sigs|top_categories (pipe-delimited)
 """
 import ipaddress, json, os, re, sys
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 # Parse date if passed as argument (YYYY-MM-DD)
 target_date = sys.argv[1] if len(sys.argv) > 1 else None
@@ -18,7 +18,9 @@ if not target_date:
     yesterday_dt = today_dt - timedelta(days=1)
     dates_to_search = [yesterday_dt.strftime("%Y-%m-%d"), today_dt.strftime("%Y-%m-%d")]
 else:
-    dates_to_search = [target_date]
+    # target_date is a UTC day; eve.json carries local time, which may already be on the next date
+    next_day = datetime.strptime(target_date, "%Y-%m-%d") + timedelta(days=1)
+    dates_to_search = [target_date, next_day.strftime("%Y-%m-%d")]
 
 # Only attacks on the honeypot: inbound from a public address to a port the honeypot listens on
 # (docker-compose, Caddy proxy, samba, tarpit). Without it the blog published the LAN's own
@@ -59,7 +61,8 @@ for line in raw_lines:
         entry = json.loads(line.strip())
         ts = entry.get("timestamp", "")
         if target_date:
-            if not ts.startswith(target_date):
+            utc = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S.%f%z").astimezone(timezone.utc)
+            if utc.strftime("%Y-%m-%d") != target_date:
                 continue
         else:
             if ts[:16] < since:

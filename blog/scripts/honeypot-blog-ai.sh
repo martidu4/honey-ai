@@ -5,6 +5,7 @@
 # Uses local Ollama model to write the blog post
 # =============================================================================
 set -euo pipefail
+shopt -u patsub_replacement 2>/dev/null || true  # bash 5.2+: keep "&" literal in ${x//a/b}
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # Paths are overridable from the environment; defaults are a generic install, see blog/README.md.
 SCRIPTS_DIR="${SCRIPTS_DIR:-/opt/honeyai/scripts}"
@@ -12,10 +13,16 @@ ENV_FILE="${ENV_FILE:-${SCRIPTS_DIR}/.env}"
 source "$ENV_FILE"
 
 # === CONFIG ===
-TODAY="${TODAY:-$(date '+%Y-%m-%d')}"
 BLOG_DIR="${BLOG_DIR:-/mnt/ssd/www/honeypot-blog}"
-REPORT_FILE="${BLOG_DIR}/src/content/reports/${TODAY}.md"
-BLOG_FILE="${BLOG_FILE:-${BLOG_DIR}/src/content/blog/${TODAY}.md}"
+# The day of the post is that of the last published report (a UTC day), not "today"
+REPORT_DATE="${1:-${REPORT_DATE:-${TODAY:-}}}"
+if [[ -z "$REPORT_DATE" ]]; then
+    for f in "${BLOG_DIR}/src/content/reports/"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].md; do
+        [[ -f "$f" ]] && REPORT_DATE=$(basename "$f" .md)
+    done
+fi
+REPORT_FILE="${BLOG_DIR}/src/content/reports/${REPORT_DATE}.md"
+BLOG_FILE="${BLOG_FILE:-${BLOG_DIR}/src/content/blog/${REPORT_DATE}.md}"
 LOG="${LOG:-${SCRIPTS_DIR}/honeypot-publish.log}"
 AI_MODEL="${AI_MODEL:-claude-haiku-5-5}"
 OLLAMA_MODEL="${OLLAMA_MODEL:-qwen2.5:1.5b}"  # fallback if the Claude API fails
@@ -75,6 +82,8 @@ SNMP_EVENTS_COUNT=$(get_val snmp_events)
 SNMP_IPS_COUNT=$(get_val snmp_ips)
 PORTSCAN_EVENTS_COUNT=$(get_val portscan_events)
 PORTSCAN_IPS_COUNT=$(get_val portscan_ips)
+UNIQUE_IPS=$(get_val unique_ips)
+PASSWORDS_UNIDENTIFIED=$(get_val passwords_unidentified)
 PROMPT_INJECTION_BLOCKED=$(get_val prompt_injection_blocked)
 IDENTITY_LEAK_BLOCKED=$(get_val identity_leak_blocked)
 
@@ -82,19 +91,29 @@ IDENTITY_LEAK_BLOCKED=$(get_val identity_leak_blocked)
 CANARY_DETAILS="No canary tokens triggered"
 CANARY_JSON="${CANARY_JSON:-${SCRIPTS_DIR}/.canarytoken-triggers.json}"
 if [[ -f "$CANARY_JSON" ]] && [[ "${CANARY_TRIGGERS:-0}" -gt 0 ]]; then
-    export CANARY_JSON
+    export CANARY_JSON REPORT_DATE
     CANARY_DETAILS=$(python3 <<'CANARY_PY'
 import json, os, re
+from collections import Counter
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+def utc_day(ts):
+    try:
+        return parsedate_to_datetime(ts).astimezone(timezone.utc).strftime("%Y-%m-%d")
+    except Exception:
+        m = re.search(r"\d{1,2}\s+[A-Za-z]+\s+\d{4}", str(ts))
+        return datetime.strptime(m.group(0), "%d %b %Y").strftime("%Y-%m-%d") if m else ""
 # Attacker-controlled text going into the prompt: plain characters only, capped
 clean = lambda v, n: re.sub(r"[^\w .,;:/()+=-]", "", str(v))[:n]
 cj = os.environ.get("CANARY_JSON", "")
 if cj and os.path.isfile(cj):
-    d = json.load(open(cj))
-    for t in d[-5:]:
-        tt = clean(t.get("token_type", "?"), 30)
-        ip = clean(t.get("source_ip", "?"), 45)
-        ua = clean(t.get("user_agent", "?"), 100)
-        print(f"  {tt} token from {ip} - user-agent: {ua}")
+    d = [t for t in json.load(open(cj)) if utc_day(t.get("timestamp", "")) == os.environ["REPORT_DATE"]]
+    # One line per source IP, so the same visitor repeating is not told as several events
+    ips = Counter(clean(t.get("source_ip", "?"), 45) for t in d)
+    print(f"  {len(d)} triggers from {len(ips)} distinct IPs")
+    for ip, n in ips.most_common(5):
+        t = next(t for t in reversed(d) if clean(t.get("source_ip", "?"), 45) == ip)
+        print(f"  {clean(t.get('token_type', '?'), 30)} token from {ip} ({n}x) - user-agent: {clean(t.get('user_agent', '?'), 100)}")
 CANARY_PY
     )
 fi
@@ -104,31 +123,15 @@ TOP_IPS=$(echo "$FRONTMATTER" | grep '^top_ips:' | cut -d: -f2-)
 TOP_PASS=$(echo "$FRONTMATTER" | grep '^top_passwords:' | cut -d: -f2-)
 GALAH_PATHS=$(echo "$FRONTMATTER" | grep '^galah_top_paths:' | cut -d: -f2-)
 
-TOTAL_IPS=$((${COWRIE_IPS:-0} + ${OC_IPS:-0} + ${GALAH_IPS:-0}))
+TOTAL_IPS=${UNIQUE_IPS:-0}
+# Reports written before unique_ips existed
+[[ "$TOTAL_IPS" -gt 0 ]] || TOTAL_IPS=$((${COWRIE_IPS:-0} + ${OC_IPS:-0} + ${GALAH_IPS:-0}))
 TOTAL_EVENTS=$((${COWRIE_CONN:-0} + ${OC_EVENTS:-0} + ${GALAH_REQ:-0}))
 
-# === Malware capture data ===
-MALWARE_SUMMARY="No malware captured today"
-MALWARE_COUNT=0
+# Daily summaries of other jobs: not tied to the report day, so they stay out of the post.
+# Still cleaned up below.
 MALWARE_FILE="${SCRIPTS_DIR}/.malware-daily-summary"
-if [[ -f "$MALWARE_FILE" ]]; then
-    MALWARE_COUNT=$(wc -l < "$MALWARE_FILE")
-    MALWARE_DETAILS=$(cat "$MALWARE_FILE" | head -5)
-    MALWARE_SUMMARY="Malware samples captured: $MALWARE_COUNT. Details: $MALWARE_DETAILS"
-fi
-
-# === Endlessh tarpit data ===
-ENDLESSH_SUMMARY="No tarpit data"
 E_FILE="${SCRIPTS_DIR}/.endlessh-daily-summary"
-[[ -f "$E_FILE" ]] && { IFS="|" read -r E_TRAPPED E_IPS E_TIME < "$E_FILE"; ENDLESSH_SUMMARY="Trapped $E_TRAPPED connections from $E_IPS IPs, wasted $E_TIME"; }
-
-# === GeoIP country data ===
-GEOIP_DATA="No GeoIP data"
-[[ -f "${SCRIPTS_DIR}/.geoip-daily-summary" ]] && GEOIP_DATA=$(cat "${SCRIPTS_DIR}/.geoip-daily-summary")
-
-# === TTY attacker commands ===
-TTY_DATA="No TTY sessions"
-[[ -f "${SCRIPTS_DIR}/.tty-daily-summary" ]] && TTY_DATA=$(cat "${SCRIPTS_DIR}/.tty-daily-summary")
 
 # === Truncate long data fields to prevent prompt bloat ===
 # (SSH keys in top_commands can be 500+ chars alone)
@@ -136,11 +139,7 @@ truncate_field() { local val="$1"; local max="${2:-200}"; [[ ${#val} -gt $max ]]
 TOP_IPS=$(truncate_field "$TOP_IPS" 200)
 TOP_PASS=$(truncate_field "$TOP_PASS" 200)
 GALAH_PATHS=$(truncate_field "$GALAH_PATHS" 200)
-TTY_DATA=$(truncate_field "$TTY_DATA" 300)
-GEOIP_DATA=$(truncate_field "$GEOIP_DATA" 300)
-CANARY_DETAILS=$(truncate_field "$CANARY_DETAILS" 200)
-MALWARE_SUMMARY=$(truncate_field "$MALWARE_SUMMARY" 200)
-ENDLESSH_SUMMARY=$(truncate_field "$ENDLESSH_SUMMARY" 200)
+CANARY_DETAILS=$(truncate_field "$CANARY_DETAILS" 700)
 BACKFIRE_TARGETS=$(truncate_field "$BACKFIRE_TARGETS" 200)
 MCP_TOOLS=$(truncate_field "${MCP_TOOLS:-}" 200)
 # Remove Suricata sigs/cats arrays (too verbose for prompt, just use alert counts)
@@ -151,65 +150,66 @@ SURI_CATS=""
 PROMPT=$(cat << 'PROMPTEOF'
 Cybersecurity analyst writing daily threat blog for honey-ai.dev (Raspberry Pi 5 honeypot, Spain). Write 400-600 word analysis for DATE_PLACEHOLDER. English, factual, ## headers. No YAML frontmatter.
 
-Data: SSH COWRIE_CONN_PH conn/COWRIE_LOGINS_PH logins/COWRIE_CMDS_PH cmds/COWRIE_IPS_PH IPs. Multi-protocol(FTP/Telnet/SMTP/MySQL/Redis/Git/VNC/RDP): OC_EVENTS_PH events/OC_IPS_PH IPs. HTTP: GALAH_REQ_PH req/GALAH_IPS_PH IPs. Suricata IDS: SURI_ALERTS_PH alerts/SURI_IPS_PH IPs. Severity: SEVERITY_PH. Total ~TOTAL_IPS_PH attackers. AbuseIPDB: ABUSE_PH reported.
+Data (one UTC day): SSH COWRIE_CONN_PH SSH events (events, not connections)/COWRIE_LOGINS_PH auth attempts/COWRIE_CMDS_PH cmds/COWRIE_IPS_PH IPs. Multi-protocol(FTP/Telnet/SMTP/MySQL/Redis/Git/VNC/RDP): OC_EVENTS_PH events/OC_IPS_PH IPs. HTTP: GALAH_REQ_PH req/GALAH_IPS_PH IPs. Suricata IDS: SURI_ALERTS_PH alerts/SURI_IPS_PH IPs. Severity: SEVERITY_PH. Unique IPs across all protocols: TOTAL_IPS_PH. AbuseIPDB: ABUSE_PH reports sent.
 Top IPs: TOP_IPS_PH
-Top passwords: TOP_PASS_PH
+Top identified passwords (cleartext, matched against a dictionary): TOP_PASS_PH
+Password attempts not identified (not included above): UNIDENTIFIED_PH
 HTTP paths: GALAH_PATHS_PH
-GeoIP: GEOIP_PH
-Tarpit: ENDLESSH_PH
-Malware: MALWARE_PH
 Canarytokens: CANARY_PH triggers. CANARY_DETAILS_PH
-Backfire scans: BACKFIRE_SCANS_PH scans/BACKFIRE_IPS_PH open. Targets: BACKFIRE_TARGETS_PH
+Reverse port scans: BACKFIRE_SCANS_PH results with open ports, on BACKFIRE_IPS_PH hosts. Targets: BACKFIRE_TARGETS_PH
 MCP trap: MCP_REQ_PH req/MCP_IPS_PH IPs. Tools: MCP_TOOLS_PH
 MSSQL: MSSQL_EVENTS_PH/MSSQL_IPS_PH. SNMP: SNMP_EVENTS_PH/SNMP_IPS_PH. Portscans: PORTSCAN_EVENTS_PH/PORTSCAN_IPS_PH.
 AI defense: PROMPT_INJECTION_PH injection blocked, IDENTITY_LEAK_PH leak blocked.
-TTY commands: TTY_PH
 
-Sections (skip if data=0): Threat Overview, Geographic Analysis, SSH Brute Force, Post-Exploitation, Web Scanning, IDS & Scan Intel, Malware, Tarpit, Canarytokens, MCP Trap, Portscans, AI Defense, Community Defense.
-Rules: use only provided numbers, no invented data, end with Pi5/Spain/open-source note.
+Sections (skip if data=0): Threat Overview, SSH Brute Force, Post-Exploitation, Web Scanning, IDS & Scan Intel, Canarytokens, MCP Trap, Portscans, AI Defense, Community Defense.
+Facts: the honeypot accepts ANY password, so an accepted login is not a compromise and not a guessed password. Severity is only the event volume compared with the median of the last 30 reports.
+Rules: use only provided numbers, no invented data. Do not assert causes, motives, campaigns, coordination, botnets, malware families or attribution that are not in the data. Never call SSH events "connections". End with Pi5/Spain/open-source note.
 PROMPTEOF
 )
 
-# Replace placeholders
-PROMPT="${PROMPT//DATE_PLACEHOLDER/$TODAY}"
-PROMPT="${PROMPT//COWRIE_CONN_PH/$COWRIE_CONN}"
-PROMPT="${PROMPT//COWRIE_LOGINS_PH/$COWRIE_LOGINS}"
-PROMPT="${PROMPT//COWRIE_CMDS_PH/$COWRIE_CMDS}"
-PROMPT="${PROMPT//COWRIE_IPS_PH/$COWRIE_IPS}"
-PROMPT="${PROMPT//OC_EVENTS_PH/$OC_EVENTS}"
-PROMPT="${PROMPT//OC_IPS_PH/$OC_IPS}"
-PROMPT="${PROMPT//GALAH_REQ_PH/$GALAH_REQ}"
-PROMPT="${PROMPT//GALAH_IPS_PH/$GALAH_IPS}"
-PROMPT="${PROMPT//SURI_ALERTS_PH/$SURI_ALERTS}"
-PROMPT="${PROMPT//SURI_IPS_PH/$SURI_IPS}"
-PROMPT="${PROMPT//SURI_SIGS_PH/$SURI_SIGS}"
-PROMPT="${PROMPT//SURI_CATS_PH/$SURI_CATS}"
-PROMPT="${PROMPT//SEVERITY_PH/$SEVERITY}"
-PROMPT="${PROMPT//TOTAL_IPS_PH/$TOTAL_IPS}"
-PROMPT="${PROMPT//ABUSE_PH/$ABUSE_REPORTED}"
-PROMPT="${PROMPT//TOP_IPS_PH/$TOP_IPS}"
-PROMPT="${PROMPT//TOP_PASS_PH/$TOP_PASS}"
-PROMPT="${PROMPT//GALAH_PATHS_PH/$GALAH_PATHS}"
-PROMPT="${PROMPT//CANARY_PH/$CANARY_TRIGGERS}"
-PROMPT="${PROMPT//CANARY_DETAILS_PH/$CANARY_DETAILS}"
-PROMPT="${PROMPT//MALWARE_PH/$MALWARE_SUMMARY}"
-PROMPT="${PROMPT//ENDLESSH_PH/$ENDLESSH_SUMMARY}"
-PROMPT="${PROMPT//GEOIP_PH/$GEOIP_DATA}"
-PROMPT="${PROMPT//TTY_PH/$TTY_DATA}"
-PROMPT="${PROMPT//BACKFIRE_SCANS_PH/$BACKFIRE_SCANS}"
-PROMPT="${PROMPT//BACKFIRE_IPS_PH/$BACKFIRE_IPS}"
-PROMPT="${PROMPT//BACKFIRE_TARGETS_PH/$BACKFIRE_TARGETS}"
-PROMPT="${PROMPT//MCP_REQ_PH/$MCP_REQ}"
-PROMPT="${PROMPT//MCP_IPS_PH/$MCP_IPS_COUNT}"
-PROMPT="${PROMPT//MCP_TOOLS_PH/$MCP_TOOLS}"
-PROMPT="${PROMPT//MSSQL_EVENTS_PH/$MSSQL_EVENTS_COUNT}"
-PROMPT="${PROMPT//MSSQL_IPS_PH/$MSSQL_IPS_COUNT}"
-PROMPT="${PROMPT//SNMP_EVENTS_PH/$SNMP_EVENTS_COUNT}"
-PROMPT="${PROMPT//SNMP_IPS_PH/$SNMP_IPS_COUNT}"
-PROMPT="${PROMPT//PORTSCAN_EVENTS_PH/$PORTSCAN_EVENTS_COUNT}"
-PROMPT="${PROMPT//PORTSCAN_IPS_PH/$PORTSCAN_IPS_COUNT}"
-PROMPT="${PROMPT//PROMPT_INJECTION_PH/$PROMPT_INJECTION_BLOCKED}"
-PROMPT="${PROMPT//IDENTITY_LEAK_PH/$IDENTITY_LEAK_BLOCKED}"
+# Replace placeholders in a single pass: attacker text that contains "XXX_PH" is not expanded again
+PROMPT=$(python3 - "$PROMPT" \
+    "DATE_PLACEHOLDER=$REPORT_DATE" \
+    "COWRIE_CONN_PH=$COWRIE_CONN" \
+    "COWRIE_LOGINS_PH=$COWRIE_LOGINS" \
+    "COWRIE_CMDS_PH=$COWRIE_CMDS" \
+    "COWRIE_IPS_PH=$COWRIE_IPS" \
+    "OC_EVENTS_PH=$OC_EVENTS" \
+    "OC_IPS_PH=$OC_IPS" \
+    "GALAH_REQ_PH=$GALAH_REQ" \
+    "GALAH_IPS_PH=$GALAH_IPS" \
+    "SURI_ALERTS_PH=$SURI_ALERTS" \
+    "SURI_IPS_PH=$SURI_IPS" \
+    "SURI_SIGS_PH=$SURI_SIGS" \
+    "SURI_CATS_PH=$SURI_CATS" \
+    "SEVERITY_PH=$SEVERITY" \
+    "TOTAL_IPS_PH=$TOTAL_IPS" \
+    "ABUSE_PH=$ABUSE_REPORTED" \
+    "TOP_IPS_PH=$TOP_IPS" \
+    "TOP_PASS_PH=$TOP_PASS" \
+    "GALAH_PATHS_PH=$GALAH_PATHS" \
+    "CANARY_PH=$CANARY_TRIGGERS" \
+    "CANARY_DETAILS_PH=$CANARY_DETAILS" \
+    "BACKFIRE_SCANS_PH=$BACKFIRE_SCANS" \
+    "BACKFIRE_IPS_PH=$BACKFIRE_IPS" \
+    "BACKFIRE_TARGETS_PH=$BACKFIRE_TARGETS" \
+    "MCP_REQ_PH=$MCP_REQ" \
+    "MCP_IPS_PH=$MCP_IPS_COUNT" \
+    "MCP_TOOLS_PH=$MCP_TOOLS" \
+    "MSSQL_EVENTS_PH=$MSSQL_EVENTS_COUNT" \
+    "MSSQL_IPS_PH=$MSSQL_IPS_COUNT" \
+    "SNMP_EVENTS_PH=$SNMP_EVENTS_COUNT" \
+    "SNMP_IPS_PH=$SNMP_IPS_COUNT" \
+    "PORTSCAN_EVENTS_PH=$PORTSCAN_EVENTS_COUNT" \
+    "UNIDENTIFIED_PH=$PASSWORDS_UNIDENTIFIED" \
+    "PORTSCAN_IPS_PH=$PORTSCAN_IPS_COUNT" \
+    "PROMPT_INJECTION_PH=$PROMPT_INJECTION_BLOCKED" \
+    "IDENTITY_LEAK_PH=$IDENTITY_LEAK_BLOCKED" << 'PHEOF'
+import re, sys
+values = dict(a.split("=", 1) for a in sys.argv[2:])
+print(re.sub(r"DATE_PLACEHOLDER|[A-Z_]+_PH", lambda m: values.get(m.group(0), m.group(0)), sys.argv[1]), end="")
+PHEOF
+)
 
 # Write prompt to temp file to avoid bash expansion issues with special chars ($, >>, quotes)
 PROMPT_TMP=$(mktemp)
@@ -351,25 +351,16 @@ if [[ $CLEAN_LEN -lt 150 ]]; then
 fi
 
 # === Generate SEO title ===
-HUMAN_DATE=$(date -d "$TODAY" '+%B %-d, %Y' 2>/dev/null || date -j -f '%Y-%m-%d' "$TODAY" '+%B %-d, %Y' 2>/dev/null || echo "$TODAY")
+HUMAN_DATE=$(date -d "$REPORT_DATE" '+%B %-d, %Y' 2>/dev/null || date -j -f '%Y-%m-%d' "$REPORT_DATE" '+%B %-d, %Y' 2>/dev/null || echo "$REPORT_DATE")
 TITLE="Honeypot Threat Analysis — ${HUMAN_DATE}"
 
-# Derive description from severity
-case "$SEVERITY" in
-    quiet)    DESC="Quiet day on the honeypot network with minimal attack activity." ;;
-    low)      DESC="Low-level scanning and brute force activity detected across all honeypot services." ;;
-    medium)   DESC="Moderate attack activity with sustained brute force campaigns targeting SSH and web services." ;;
-    high)     DESC="High-intensity attack day with aggressive scanning from ${TOTAL_IPS} unique IPs." ;;
-    critical) DESC="Critical threat level — massive coordinated attack activity across all honeypot services." ;;
-    *)        DESC="Daily threat analysis from Raspberry Pi 5 honeypot network." ;;
-esac
+DESC="Honeypot activity on ${HUMAN_DATE} (UTC): ${TOTAL_IPS} unique IPs. Severity: ${SEVERITY}, compared with recent days."
 
 # === Generate tags from data ===
 TAGS="\"ssh-brute-force\", \"honeypot\""
 [[ ${GALAH_REQ:-0} -gt 0 ]] && TAGS="${TAGS}, \"web-scanning\""
 [[ ${OC_EVENTS:-0} -gt 50 ]] && TAGS="${TAGS}, \"multi-protocol\""
 [[ "$SEVERITY" == "high" || "$SEVERITY" == "critical" ]] && TAGS="${TAGS}, \"high-severity\""
-[[ ${MALWARE_COUNT:-0} -gt 0 ]] && TAGS="${TAGS}, \"malware-capture\""
 [[ ${MCP_REQ:-0} -gt 0 ]] && TAGS="${TAGS}, \"mcp-agent-trap\""
 [[ ${PORTSCAN_EVENTS_COUNT:-0} -gt 0 ]] && TAGS="${TAGS}, \"portscan-detection\""
 TAGS="${TAGS}, \"threat-intelligence\""
@@ -379,22 +370,21 @@ TAGS="${TAGS}, \"threat-intelligence\""
 cat > "$BLOG_FILE" << MDEOF
 ---
 title: "${TITLE}"
-date: ${TODAY}
+date: ${REPORT_DATE}
 description: "${DESC}"
 severity: ${SEVERITY}
 tags: [${TAGS}]
 total_ips: ${TOTAL_IPS}
 total_events: ${TOTAL_EVENTS}
 ai_model: "${AI_MODEL}"
-malware_captured: ${MALWARE_COUNT:-0}
-report_date: "${TODAY}"
+report_date: "${REPORT_DATE}"
 ---
 
 ${AI_CONTENT}
 
 ---
 
-*This analysis was generated by ${AI_MODEL} ${AI_WHERE}. All data comes from real attacks captured in the last 24 hours by HoneyAI. View the [raw data report](/reports/${TODAY}) for complete metrics.*
+*This analysis was generated by ${AI_MODEL} ${AI_WHERE}. All data comes from traffic captured by HoneyAI on ${REPORT_DATE} (UTC). View the [raw data report](/reports/${REPORT_DATE}) for complete metrics.*
 MDEOF
 
 log "Blog post written: ${BLOG_FILE}"
@@ -425,15 +415,15 @@ DEPLOY_RETRY_WAIT="${DEPLOY_RETRY_WAIT:-60}"
 QUARANTINE_DIR="${QUARANTINE_DIR:-${SCRIPTS_DIR}/blog-quarantine}"
 if ! vercel --prod --yes >> "$LOG" 2>&1 && { log "Vercel deploy failed: retrying with the post in ${DEPLOY_RETRY_WAIT}s..."; sleep "$DEPLOY_RETRY_WAIT"; ! vercel --prod --yes >> "$LOG" 2>&1; }; then
     mkdir -p "$QUARANTINE_DIR"
-    mv "$BLOG_FILE" "${QUARANTINE_DIR}/blog-${TODAY}.md"
-    log "Vercel deploy failed: post quarantined in ${QUARANTINE_DIR}/blog-${TODAY}.md, retrying without it"
+    mv "$BLOG_FILE" "${QUARANTINE_DIR}/blog-${REPORT_DATE}.md"
+    log "Vercel deploy failed: post quarantined in ${QUARANTINE_DIR}/blog-${REPORT_DATE}.md, retrying without it"
     if vercel --prod --yes >> "$LOG" 2>&1; then
-        tg "⚠️ <b>Honeypot Blog</b>: build failed with the AI post ${TODAY}. Post quarantined in ${QUARANTINE_DIR}, blog deployed without it."
+        tg "⚠️ <b>Honeypot Blog</b>: build failed with the AI post ${REPORT_DATE}. Post quarantined in ${QUARANTINE_DIR}, blog deployed without it."
         log "Deployed without today's post"
         exit 1
     fi
-    mv "${QUARANTINE_DIR}/blog-${TODAY}.md" "$BLOG_FILE"
-    tg "❌ <b>Honeypot Blog</b>: deploy failed also without the AI post ${TODAY}. Check ${LOG}."
+    mv "${QUARANTINE_DIR}/blog-${REPORT_DATE}.md" "$BLOG_FILE"
+    tg "❌ <b>Honeypot Blog</b>: deploy failed also without the AI post ${REPORT_DATE}. Check ${LOG}."
     log "ERROR: deploy failed also without today's post; post restored"
     exit 1
 fi

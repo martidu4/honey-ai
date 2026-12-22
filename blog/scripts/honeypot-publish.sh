@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # =============================================================================
 # HONEYPOT PUBLISH — Genera post diario en Astro + deploy a Vercel
-# Cron: 30 22 * * *   (30 min después del reporte Telegram)
+# Cron: 10 3 * * *    (informa del día UTC anterior, ya cerrado)
+# Uso:  honeypot-publish.sh [YYYY-MM-DD]   (por defecto, ayer en UTC)
 # Pi 5: /opt/honeyai/scripts/honeypot-publish.sh
 # =============================================================================
 set -Eeuo pipefail
+shopt -u patsub_replacement 2>/dev/null || true  # bash 5.2+: keep "&" literal in ${x//a/b}
 
 # Paths are overridable from the environment; defaults are a generic install, see blog/README.md.
 SCRIPTS_DIR="${SCRIPTS_DIR:-/opt/honeyai/scripts}"
@@ -25,18 +27,19 @@ fi
 
 BLOG_DIR="${BLOG_DIR:-/mnt/ssd/www/honeypot-blog}"
 CONTENT_DIR="${BLOG_DIR}/src/content/reports"
-TODAY=${TODAY:-$(date '+%Y-%m-%d')}
-POST_FILE="${CONTENT_DIR}/${TODAY}.md"
+REPORT_DATE="${1:-${REPORT_DATE:-$(date -u -d yesterday '+%Y-%m-%d')}}"
+[[ "$REPORT_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "Fecha no válida: $REPORT_DATE" >&2; exit 1; }
+POST_FILE="${CONTENT_DIR}/${REPORT_DATE}.md"
 
 log() { echo "[$(date '+%H:%M:%S')] $*" | tee -a "$LOG"; }
 
 # Evitar doble ejecución
 if [[ -f "$POST_FILE" ]]; then
-    log "Post del día ya existe: $POST_FILE — saltando."
+    log "Post de ese día ya existe: $POST_FILE — saltando."
     exit 0
 fi
 
-log "=== HONEYPOT PUBLISH ${TODAY} ==="
+log "=== HONEYPOT PUBLISH ${REPORT_DATE} ==="
 
 # ============================================================
 # 1. HONEYAI DATA
@@ -46,8 +49,17 @@ HONEYAI_STATS_SCRIPT="${HONEYAI_STATS_SCRIPT:-${HONEYAI_DIR}/honeyai-stats.py}"
 
 if [[ -f "$HONEYAI_JSON_FILE" && -f "$HONEYAI_STATS_SCRIPT" ]]; then
     log "Parsing HoneyAI events..."
+    # events.json rotates by size: also read every rotated file (suffix = epoch in ms) closed
+    # after the report day began
+    DAY_START_MS=$(( $(date -u -d "$REPORT_DATE" +%s) * 1000 ))
+    EVENT_FILES=()
+    for f in "$HONEYAI_JSON_FILE".*; do
+        suffix="${f##*.}"
+        [[ "$suffix" =~ ^[0-9]+$ ]] && (( suffix >= DAY_START_MS )) && EVENT_FILES+=("$f")
+    done
+    EVENT_FILES+=("$HONEYAI_JSON_FILE")
     # Own-IP events never reach the stats; with no OWN_IP the pattern matches nothing
-    HONEYAI_JSON=$(python3 "$HONEYAI_STATS_SCRIPT" <(grep -avF "\"ip\":\"${OWN_IP:-none}\"" "$HONEYAI_JSON_FILE") "$TODAY" 2>/dev/null || echo "{}")
+    HONEYAI_JSON=$(python3 "$HONEYAI_STATS_SCRIPT" <(cat "${EVENT_FILES[@]}" | grep -avF "\"ip\":\"${OWN_IP:-none}\"") "$REPORT_DATE" 2>/dev/null || echo "{}")
     
     get_val() {
         echo "$HONEYAI_JSON" | python3 -c "import sys, json; print(json.load(sys.stdin).get('$1', $2))" 2>/dev/null || echo "$2"
@@ -72,6 +84,9 @@ if [[ -f "$HONEYAI_JSON_FILE" && -f "$HONEYAI_STATS_SCRIPT" ]]; then
     GALAH_REQUESTS=$(get_val "galah_requests" 0)
     GALAH_IPS=$(get_val "galah_ips" 0)
     
+    UNIQUE_IPS=$(get_val "unique_ips" 0)
+    PASSWORDS_UNIDENTIFIED=$(get_val "passwords_unidentified" 0)
+
     TOP_IPS_RAW=$(get_arr "top_ips")
     TOP_PASS_RAW=$(get_arr "top_passwords")
     TOP_CMDS_RAW=$(get_arr "top_commands")
@@ -105,6 +120,7 @@ if [[ -f "$HONEYAI_JSON_FILE" && -f "$HONEYAI_STATS_SCRIPT" ]]; then
 else
     log "WARNING: HoneyAI files not found. Setting metrics to 0."
     COWRIE_CONNECTIONS=0; COWRIE_LOGINS=0; COWRIE_COMMANDS=0; COWRIE_IPS=0
+    UNIQUE_IPS=0; PASSWORDS_UNIDENTIFIED=0
     OC_EVENTS=0; OC_IPS=0
     GALAH_REQUESTS=0; GALAH_IPS=0
     TOP_IPS_RAW=""; TOP_PASS_RAW=""; TOP_CMDS_RAW=""
@@ -124,44 +140,32 @@ fi
 # 1.5 CANARYTOKEN DATA
 CANARY_JSON="${CANARY_JSON:-${SCRIPTS_DIR}/.canarytoken-triggers.json}"
 CANARY_TRIGGERS=0
-CANARY_DETAILS="No canary tokens triggered"
 if [[ -f "$CANARY_JSON" ]]; then
-    CANARY_TRIGGERS=$(python3 - "$CANARY_JSON" "$TODAY" << 'CANARYEOF'
+    CANARY_TRIGGERS=$(python3 - "$CANARY_JSON" "$REPORT_DATE" << 'CANARYEOF'
 import json, sys, re
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+
+def utc_day(ts):
+    # Mail Date header to its UTC day; anything else: the date written in it
+    try:
+        return parsedate_to_datetime(ts).astimezone(timezone.utc).strftime("%Y-%m-%d")
+    except Exception:
+        m = re.search(r'\d{1,2}\s+[A-Za-z]+\s+\d{4}', ts)
+        return datetime.strptime(m.group(0), "%d %b %Y").strftime("%Y-%m-%d") if m else ""
+
 count = 0
 try:
-    target = sys.argv[2]
-    d = json.load(open(sys.argv[1]))
-    for t in d:
-        ts = t.get('timestamp', '')
-        m = re.search(r'\d{1,2}\s+[A-Za-z]+\s+\d{4}', ts)
-        if m:
-            dt = datetime.strptime(m.group(0), "%d %b %Y")
-            if dt.strftime("%Y-%m-%d") == target:
-                count += 1
-except:
+    for t in json.load(open(sys.argv[1])):
+        try:
+            count += utc_day(t.get('timestamp', '')) == sys.argv[2]
+        except Exception:
+            pass
+except Exception:
     pass
 print(count)
 CANARYEOF
-    ) 2>/dev/null || echo 0
-    CANARY_DETAILS=$(python3 - "$CANARY_JSON" "$TODAY" << 'CANARYEOF2'
-import json, sys, re
-from datetime import datetime
-try:
-    target = sys.argv[2]
-    d = json.load(open(sys.argv[1]))
-    for t in d:
-        ts = t.get('timestamp', '')
-        m = re.search(r'\d{1,2}\s+[A-Za-z]+\s+\d{4}', ts)
-        if m:
-            dt = datetime.strptime(m.group(0), "%d %b %Y")
-            if dt.strftime("%Y-%m-%d") == target:
-                print(f"  {t.get('token_type', '?')}: {t.get('source_ip', '?')}")
-except:
-    pass
-CANARYEOF2
-    ) 2>/dev/null || true
+    ) 2>/dev/null || CANARY_TRIGGERS=0
 fi
 
 # ============================================================
@@ -171,7 +175,8 @@ ABUSE_REPORTED=0
 HONEYAI_LOG_FILE="${HONEYAI_LOG_FILE:-${HONEYAI_DIR}/logs/honeyai.log}"
 if [[ -f "$HONEYAI_LOG_FILE" ]]; then
     set +o pipefail
-    ABUSE_REPORTED=$(grep -a "${TODAY}" "$HONEYAI_LOG_FILE" 2>/dev/null | grep -a -c "AbuseIPDB: reported" || true)
+    # honeyai.log, honeyai1.log... (winston rotation)
+    ABUSE_REPORTED=$(cat "${HONEYAI_LOG_FILE%.log}"*.log 2>/dev/null | grep -a "\"timestamp\":\"${REPORT_DATE}T" | grep -a -c "AbuseIPDB: reported" || true)
     set -o pipefail
     [[ "$ABUSE_REPORTED" =~ ^[0-9]+$ ]] || ABUSE_REPORTED=0
 fi
@@ -186,10 +191,11 @@ SURICATA_TOP_SIGS_RAW=""
 SURICATA_CATEGORIES_RAW=""
 
 if [[ -f "$SURICATA_LOG" ]]; then
-    SURI_RAW=$(SURICATA_LOG="$SURICATA_LOG" python3 "${SCRIPTS_DIR}/suricata-stats.py" "$TODAY" 2>/dev/null || echo "0|0||")
+    SURI_RAW=$(SURICATA_LOG="$SURICATA_LOG" python3 "${SCRIPTS_DIR}/suricata-stats.py" "$REPORT_DATE" 2>/dev/null || echo "0|0||")
     SURICATA_ALERTS=$(echo "$SURI_RAW" | cut -d'|' -f1)
     SURICATA_IPS=$(echo "$SURI_RAW" | cut -d'|' -f2)
-    SURICATA_TOP_SIGS_RAW=$(echo "$SURI_RAW" | cut -d'|' -f3 | tr ';;' '\n')
+    # "ET DYN_DNS ... *.duckdns" would tell the world which dynamic DNS the house uses
+    SURICATA_TOP_SIGS_RAW=$(echo "$SURI_RAW" | cut -d'|' -f3 | tr ';;' '\n' | grep -vi 'duckdns' || true)
     SURICATA_CATEGORIES_RAW=$(echo "$SURI_RAW" | cut -d'|' -f4 | tr ';;' '\n')
 fi
 
@@ -198,12 +204,23 @@ fi
 # ============================================================
 TOTAL_EVENTS=$((COWRIE_CONNECTIONS + OC_EVENTS + SURICATA_ALERTS + MCP_REQUESTS + PORTSCAN_EVENTS))
 
-if   [[ $TOTAL_EVENTS -eq 0 ]];      then SEVERITY="quiet"
-elif [[ $TOTAL_EVENTS -lt 200 ]];    then SEVERITY="low"
-elif [[ $TOTAL_EVENTS -lt 800 ]];    then SEVERITY="medium"
-elif [[ $TOTAL_EVENTS -lt 2000 ]];   then SEVERITY="high"
-else                                       SEVERITY="critical"
-fi
+# Compared with the median of the last 30 reports before this day (same sum of fields):
+# critical >= 2x, high >= 1.25x, low <= 0.5x, medium in between or with no history
+SEVERITY=$(python3 - "$CONTENT_DIR" "$REPORT_DATE" "$TOTAL_EVENTS" << 'SEVEOF' 2>/dev/null || echo medium
+import os, re, statistics, sys
+content_dir, day, total = sys.argv[1], sys.argv[2], int(sys.argv[3])
+keys = ("cowrie_connections", "opencanary_events", "suricata_alerts", "mcp_requests", "portscan_events")
+names = sorted(n for n in os.listdir(content_dir) if re.fullmatch(r"\d{4}-\d{2}-\d{2}\.md", n) and n[:10] < day)
+history = []
+for n in names[-30:]:
+    with open(os.path.join(content_dir, n), errors="replace") as f:
+        head = f.read().split("\n---", 1)[0]
+    history.append(sum(int(v) for k, v in re.findall(r"^(\w+): (\d+)\s*$", head, re.M) if k in keys))
+median = statistics.median(history) if history else 0
+ratio = total / median if median else 1
+print("quiet" if total == 0 else "critical" if ratio >= 2 else "high" if ratio >= 1.25 else "low" if ratio <= 0.5 else "medium")
+SEVEOF
+)
 
 # ============================================================
 # 5. BUILD YAML ARRAYS
@@ -245,11 +262,11 @@ SNMP_COMMUNITIES_YAML=$(build_yaml_array "$SNMP_COMMUNITIES_RAW")
 # ============================================================
 log "Generando ${POST_FILE}..."
 
-HUMAN_DATE=$(python3 -c "import datetime, sys; d = datetime.datetime.strptime(sys.argv[1], '%Y-%m-%d'); months = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre']; print(f'{d.day} de {months[d.month-1]} de {d.year}')" "$TODAY" 2>/dev/null || date -d "$TODAY" '+%-d de %B de %Y' 2>/dev/null || echo "$TODAY")
+HUMAN_DATE=$(python3 -c "import datetime, sys; d = datetime.datetime.strptime(sys.argv[1], '%Y-%m-%d'); months = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre']; print(f'{d.day} de {months[d.month-1]} de {d.year}')" "$REPORT_DATE" 2>/dev/null || date -d "$REPORT_DATE" '+%-d de %B de %Y' 2>/dev/null || echo "$REPORT_DATE")
 
 cat > "$POST_FILE" << MDEOF
 ---
-date: ${TODAY}
+date: ${REPORT_DATE}
 cowrie_connections: ${COWRIE_CONNECTIONS}
 cowrie_logins: ${COWRIE_LOGINS}
 cowrie_commands: ${COWRIE_COMMANDS}
@@ -260,6 +277,8 @@ canarytoken_triggers: ${CANARY_TRIGGERS}
 top_ips: ${TOP_IPS_YAML}
 top_commands: ${TOP_CMDS_YAML}
 top_passwords: ${TOP_PASS_YAML}
+passwords_unidentified: ${PASSWORDS_UNIDENTIFIED}
+unique_ips: ${UNIQUE_IPS}
 abuseipdb_reported: ${ABUSE_REPORTED}
 galah_requests: ${GALAH_REQUESTS}
 galah_ips: ${GALAH_IPS}
@@ -294,13 +313,15 @@ prompt_injection_blocked: ${PROMPT_INJECTION_BLOCKED}
 identity_leak_blocked: ${IDENTITY_LEAK_BLOCKED}
 ---
 
-Automated report for ${HUMAN_DATE}. Recorded **${COWRIE_CONNECTIONS}** SSH connections and **${OC_EVENTS}** multi-protocol decoy events on HoneyAI, from **$((COWRIE_IPS + OC_IPS))** unique IPs.
-${ABUSE_REPORTED} IPs were automatically reported to the AbuseIPDB community database.
+Automated report for ${HUMAN_DATE} (UTC day). Recorded **${COWRIE_CONNECTIONS}** SSH events and **${OC_EVENTS}** multi-protocol decoy events on HoneyAI. **${UNIQUE_IPS}** unique IPs were seen across all protocols.
+${ABUSE_REPORTED} reports were sent automatically to the AbuseIPDB community database.
 
 ## SSH Activity (HoneyAI)
 
-The SSH service received **${COWRIE_LOGINS}** login attempts from **${COWRIE_IPS}** unique IPs.
-Attackers executed **${COWRIE_COMMANDS}** commands after gaining simulated system access.
+The SSH service logged **${COWRIE_LOGINS}** authentication attempts. SSH events came from **${COWRIE_IPS}** unique IPs.
+The honeypot accepts any password, so an accepted login does not mean a password was guessed.
+Attackers sent **${COWRIE_COMMANDS}** commands to the simulated system.
+Password attempts (all services) not matched against the password dictionary, and therefore not listed: **${PASSWORDS_UNIDENTIFIED}**.
 
 ## Multi-Protocol Decoys (HoneyAI)
 
@@ -309,13 +330,11 @@ from **${OC_IPS}** distinct IPs. All events are access attempts against simulate
 
 ## HTTP Web Service (HoneyAI)
 
-The web service received **${GALAH_REQUESTS}** HTTP requests from real scanners across **${GALAH_IPS}** unique IPs.
-Each attacker received a fake response generated in real time by the local AI engine (Ollama, no internet connection required).
+The web service received **${GALAH_REQUESTS}** HTTP requests from **${GALAH_IPS}** unique IPs.
 
 ## MCP Agent Trap
 
 The MCP decoy server received **${MCP_REQUESTS}** requests from **${MCP_IPS}** unique IPs.
-Attackers attempted to call internal tools including credential extraction and system command execution.
 
 ## MSSQL / SNMP Honeypots
 
@@ -332,7 +351,7 @@ Blocked **${PROMPT_INJECTION_BLOCKED}** prompt injection attempts and **${IDENTI
 
 ## Active Defense (Operation Spine)
 
-HoneyAI performed **${BACKFIRE_SCANS}** reverse port scans back to active attacker IPs. Out of these, **${BACKFIRE_IPS}** hosts were found running open public services, allowing backfire profiling.
+Reverse port scans against attacker IPs found open ports on **${BACKFIRE_IPS}** hosts (**${BACKFIRE_SCANS}** scan results).
 
 ## Network IDS (Suricata)
 
@@ -346,16 +365,62 @@ log "Post generado OK: ${POST_FILE}"
 # 7. GENERATE COUNTRY STATS (geolocation data for /stats page)
 # ============================================================
 COUNTRY_STATS_SCRIPT="${COUNTRY_STATS_SCRIPT:-${SCRIPTS_DIR}/generate-country-stats.sh}"
-if [[ -f "$COUNTRY_STATS_SCRIPT" && -f "$HONEYAI_JSON_FILE" ]]; then
+# The script keeps its geo cache (.geo-cache.json) next to the events file, so the export goes to
+# logs/ and not to /tmp (tmpfs: the cache was lost on every reboot). The container can write in
+# logs/, so a symlink planted as the cache is not followed.
+GEO_CACHE="$(dirname "$HONEYAI_JSON_FILE")/.geo-cache.json"
+if [[ -f "$COUNTRY_STATS_SCRIPT" && -f "$HONEYAI_JSON_FILE" && ! -L "$GEO_CACHE" ]]; then
     log "Generating country stats..."
     # Export events from Docker container first
-    EVENTS_EXPORT=$(mktemp)
+    EVENTS_EXPORT=$(mktemp "$(dirname "$HONEYAI_JSON_FILE")/.events-export.XXXXXX")
     docker exec honeyai cat /app/logs/events.json > "$EVENTS_EXPORT" 2>/dev/null || cp "$HONEYAI_JSON_FILE" "$EVENTS_EXPORT"
     bash "$COUNTRY_STATS_SCRIPT" "$EVENTS_EXPORT" "${BLOG_DIR}/src/data/country-stats.json" >> "$LOG" 2>&1 || log "WARNING: country stats failed (non-blocking)"
     rm -f "$EVENTS_EXPORT"
 else
     log "Skipping country stats (script or events not found)"
 fi
+
+# ============================================================
+# 7b. IoC FEED (read by api/v1/ioc.js from public/ioc-data.json)
+# ============================================================
+IOC_SOURCE="${IOC_SOURCE:-/var/www/dashboard/ioc.json}"
+OPSEC_TERMS_FILE="${OPSEC_TERMS_FILE:-$(dirname "$HONEYAI_STATS_SCRIPT")/.opsec-terms}"
+python3 - "$IOC_SOURCE" "${BLOG_DIR}/public/ioc-data.json" "$OPSEC_TERMS_FILE" "$OWN_IP" << 'IOCEOF' >> "$LOG" 2>&1 || log "WARNING: IoC feed not copied (non-blocking)"
+# Published only if fresh, valid, and with no private address nor internal term in it
+import ipaddress, json, os, re, shutil, sys, time
+src, dst, terms_file, own = sys.argv[1:5]
+
+def skip(why):
+    sys.exit(f"IoC feed not copied: {why}")
+
+if not os.path.isfile(src):
+    skip("no source file")
+if time.time() - os.path.getmtime(src) > 48 * 3600:
+    skip("older than 48 h")
+try:
+    data = json.load(open(src, encoding="utf-8"))
+    ok = isinstance(data.get("indicators"), list)
+    text = json.dumps(data, ensure_ascii=False).lower()
+except Exception:
+    ok = False
+if not ok:
+    skip("not a valid feed")
+terms = [t.strip().lower() for t in os.environ.get("OPSEC_FILTER_TERMS", "").split(",")]
+if os.path.isfile(terms_file):
+    terms += [l.strip().lower() for l in open(terms_file) if not l.startswith("#")]
+if any(t and t in text for t in terms + [own]):
+    skip("contains an internal term or the own IP")
+for token in re.findall(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])|[0-9a-f]*:[0-9a-f]*:[0-9a-f:]*", text):
+    try:
+        ip = ipaddress.ip_address(token)
+    except ValueError:
+        continue
+    if not ip.is_global:
+        skip("contains a private or reserved address")
+shutil.copyfile(src, dst + ".tmp")
+os.replace(dst + ".tmp", dst)
+print(f"IoC feed copied ({len(data['indicators'])} indicators)")
+IOCEOF
 
 # ============================================================
 # 8. DEPLOY A VERCEL (build en cloud)
@@ -378,15 +443,15 @@ DEPLOY_RETRY_WAIT="${DEPLOY_RETRY_WAIT:-60}"
 QUARANTINE_DIR="${QUARANTINE_DIR:-${SCRIPTS_DIR}/blog-quarantine}"
 if ! vercel --prod --yes >> "$LOG" 2>&1 && { log "Deploy falló: reintentando con el post en ${DEPLOY_RETRY_WAIT}s..."; sleep "$DEPLOY_RETRY_WAIT"; ! vercel --prod --yes >> "$LOG" 2>&1; }; then
     mkdir -p "$QUARANTINE_DIR"
-    mv "$POST_FILE" "${QUARANTINE_DIR}/report-${TODAY}.md"
-    log "Deploy falló: post en cuarentena (${QUARANTINE_DIR}/report-${TODAY}.md), reintentando sin él..."
+    mv "$POST_FILE" "${QUARANTINE_DIR}/report-${REPORT_DATE}.md"
+    log "Deploy falló: post en cuarentena (${QUARANTINE_DIR}/report-${REPORT_DATE}.md), reintentando sin él..."
     if vercel --prod --yes >> "$LOG" 2>&1; then
-        tg "⚠️ <b>Honeypot Blog</b>: la build falló con el reporte ${TODAY}. Post en cuarentena en ${QUARANTINE_DIR}, blog publicado sin él."
+        tg "⚠️ <b>Honeypot Blog</b>: la build falló con el reporte ${REPORT_DATE}. Post en cuarentena en ${QUARANTINE_DIR}, blog publicado sin él."
         log "Deploy completado sin el post del día."
         exit 1
     fi
-    mv "${QUARANTINE_DIR}/report-${TODAY}.md" "$POST_FILE"
-    tg "❌ <b>Honeypot Blog</b>: deploy fallido también sin el reporte ${TODAY}. Revisar ${LOG}."
+    mv "${QUARANTINE_DIR}/report-${REPORT_DATE}.md" "$POST_FILE"
+    tg "❌ <b>Honeypot Blog</b>: deploy fallido también sin el reporte ${REPORT_DATE}. Revisar ${LOG}."
     log "ERROR: deploy fallido también sin el post; post restaurado."
     exit 1
 fi
@@ -396,9 +461,10 @@ log "Deploy completado."
 # ============================================================
 # 8. NOTIFICAR TELEGRAM
 # ============================================================
-MSG=$(printf '🌐 <b>Honeypot Blog actualizado</b>\n📅 %s — Severidad: %s\n🔗 <a href="https://honey-ai.dev/reports/%s">Ver reporte →</a>' "$TODAY" "$SEVERITY" "$TODAY")
+MSG=$(printf '🌐 <b>Honeypot Blog actualizado</b>\n📅 %s — Severidad: %s\n🔗 <a href="https://honey-ai.dev/reports/%s">Ver reporte →</a>' "$REPORT_DATE" "$SEVERITY" "$REPORT_DATE")
 
-tg "$MSG"
+# Success message off (2026-11-17); failures above still notify
+# tg "$MSG"
 
 # ============================================================
 # 9. AUTO-POST MASTODON — disabled, set MASTODON_TOKEN to enable
