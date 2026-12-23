@@ -223,7 +223,7 @@ Four scripts automate the daily report lifecycle:
 ```
 
 ### scripts/honeypot-publish.sh
-Collects the attack data of the previous UTC day (already closed, so run it after 00:00 UTC) from HoneyAI logs (events.json), Suricata alerts, and community report stats. Generates a Markdown report in `src/content/reports/YYYY-MM-DD.md` with frontmatter stats.
+Collects the attack data of the previous UTC day (already closed, so run it after 00:00 UTC) from HoneyAI logs (events.json), Suricata alerts, and community report stats. Generates a Markdown report in `src/content/reports/YYYY-MM-DD.md` with frontmatter stats. Severity compares the day with the median of the previous 30 reports; Suricata alerts are not part of that sum. It also refreshes the 30-day country stats and the IoC feed (`public/ioc-data.json`), which is left as it was if any entry holds a private address, the own IP or a term from `.opsec-terms`.
 
 ### scripts/honeypot-blog-ai.sh
 Takes the stats report and sends it to Claude (`ANTHROPIC_API_KEY`), or to Ollama if that fails, to write the blog post in `src/content/blog/YYYY-MM-DD.md`. HTML in the model output is neutralised outside code blocks before writing, and the site renders raw HTML in Markdown as text anyway. Then deploys to Vercel. `DRY=1` writes the post without cleaning up or deploying.
@@ -250,6 +250,7 @@ Every path is an environment variable with a default, so the scripts run unchang
 | `CANARY_JSON` | `$SCRIPTS_DIR/.canarytoken-triggers.json` | publish, blog-ai |
 | `SURICATA_LOG` | `/var/log/suricata/eve.json` | publish, suricata-stats.py |
 | `COUNTRY_STATS_SCRIPT` | `$SCRIPTS_DIR/generate-country-stats.sh` (step skipped if missing) | publish |
+| `COMEDY_FILE` | `$BLOG_DIR/src/data/comedy.json` (attacker inputs worth a joke: `{"daily": {"passwords": {"<password>": "<joke>"}, "commands": [{"match": "<substring>", "text": "<shown>", "joke": "<joke>"}]}}`; none picked if missing) | publish |
 | `GRADUATED_FILE` | `$SCRIPTS_DIR/honeypot-graduated.txt` | graduate |
 | `WHITELIST_FILE` | `$SCRIPTS_DIR/graduate-whitelist.txt` (own IPs that must never be graduated) | graduate |
 | `IPSET_SAVE` | `$SCRIPTS_DIR/honeypot-graduated.ipset` (saved set, restored if the ipset is missing) | graduate |

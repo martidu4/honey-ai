@@ -203,6 +203,7 @@ def main():
     path_ips = {}
     
     all_ips = []
+    feed_ips = Counter()
     all_unique_ips = set()
     
     # Operation Spine (Backfire scans)
@@ -247,6 +248,9 @@ def main():
         # The IP ranking leaves out snmp/portscan: their source address can be forged
         if proto not in ('snmp', 'portscan'):
             all_ips.append(ip)
+            # Block-list feed: also without visitor IPs forwarded by the blog and our own scan results
+            if proto != 'backfire' and e.get('via_proxy') is not True:
+                feed_ips[ip] += 1
         if proto:
             all_protos.append(proto)
         all_unique_ips.add(ip)
@@ -424,45 +428,19 @@ def main():
     galah_top_paths = get_top_items(galah_paths, 5)
     galah_top_agents = get_top_items(galah_agents, 5)
     
-    # Funny passwords (excluding generic/boring ones)
-    boring_pws = {
-        'admin', 'password', 'root', '123456', '12345', '12345678', '1234', 'default',
-        'user', 'guest', 'ubuntu', 'debian', 'raspberry', 'support', 'qwerty', '123456789',
-        'admin123', 'pass', '1234567', 'oracle', 'postgres', 'mysql', 'centos', '1234567890',
-        '1qaz@wsx', 'qwe123', 'abc123', '123321', 'zxcvbn', 'azerty', 'telecom', 'admin1',
-        'admin2', '000000', '111111', '222222', '333333', '123123', '1111', 'testing', 'test',
-        'unknown', 'system', 'logins', 'login', 'manager', 'supervisor', 'cisco', 'fortinet',
-        'huawei', 'dlink', 'tplink', 'password123', 'pass123', '123pass', '(empty)'
-    }
-    funny_passwords = [p for p in set(all_passwords) if p.lower() not in boring_pws and not p.isdigit() and 4 < len(p) < 30]
-    # Sort candidates by complexity
-    funny_passwords.sort(key=lambda x: (len(set(x)) * (1.5 if not x.isalnum() else 1.0)), reverse=True)
-    funny_pass = funny_passwords[:5]
-    if not funny_pass:
-        funny_pass = get_top_items([p for p in all_passwords if not p.isdigit() and len(p) > 4], 5)
-    
-    # Funny commands (excluding standard recon ones)
-    boring_cmds_parts = {'uname', 'whoami', 'id', 'w', 'ps', 'ls', 'exit', 'uptime', 'df', 'free'}
-    funny_cmds_patterns = re.compile(r'miner|bitcoin|wallet|/etc/shadow|rm\s+-rf|backdoor|hacked|exploit|hack|wget|curl|chmod|cat|nano|vi|bash|sh|exec', re.IGNORECASE)
-    
-    candidate_cmds = []
-    for c in set(ssh_commands):
-        c_clean = c.strip()
-        if not c_clean: continue
-        if c_clean.lower() in boring_cmds_parts or len(c_clean) < 4:
-            continue
-        if any(x in c_clean.lower() for x in ('uname -a', 'cat /proc/meminfo', 'cat /proc/cpuinfo', 'ls -la')):
-            continue
-        if funny_cmds_patterns.search(c_clean):
-            candidate_cmds.append(c_clean)
-            
-    candidate_cmds.sort(key=len, reverse=True)
-    funny_cmds = candidate_cmds[:5]
-    if not funny_cmds:
-        fallback_cmds = [c for c in set(ssh_commands) if len(c) > 6 and c.lower() not in boring_cmds_parts]
-        fallback_cmds.sort(key=len, reverse=True)
-        funny_cmds = fallback_cmds[:5]
-    
+    # Comedy of the day: only passwords and commands from the blog's hand-written catalogue
+    # (src/data/comedy.json, "daily"), where each one has its joke. Rarest first; none = no comedy.
+    try:
+        with open(os.environ.get('COMEDY_FILE', '/mnt/ssd/www/honeypot-blog/src/data/comedy.json'), encoding='utf-8') as fh:
+            comedy = json.load(fh)['daily']
+    except (OSError, ValueError, KeyError):
+        comedy = {'passwords': {}, 'commands': []}
+    pw_counts = Counter(p for p in all_passwords if p in comedy['passwords'])
+    funny_pass = [p for p, _ in sorted(pw_counts.items(), key=lambda x: x[1])[:5]]
+    typed = Counter(ssh_commands + oc_commands)
+    cmd_counts = {c['text']: sum(n for t, n in typed.items() if clean(c['match']) in t) for c in comedy['commands']}
+    funny_cmds = [t for t, n in sorted(cmd_counts.items(), key=lambda x: x[1]) if n][:5]
+
     # Target files accessed
     file_patterns = re.compile(r'(wallet\.dat|passwords?\.txt|id_rsa|\.aws/credentials|\.env|db.dump|backup\.sql|config\.json)', re.IGNORECASE)
     files_accessed = [c for c in ssh_commands if file_patterns.search(c)]
@@ -503,6 +481,7 @@ def main():
         "top_passwords": top_passwords,
         "passwords_unidentified": passwords_unidentified,
         "unique_ips": len(all_unique_ips),
+        "feed_ips": [{"ip": ip, "events": n} for ip, n in feed_ips.most_common(100) if n >= 10],
         "funny_passwords": funny_pass,
         "funny_commands": funny_cmds,
         "honeypot_files_accessed": files_acc,

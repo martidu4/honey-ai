@@ -300,12 +300,15 @@ test('29: report leaves out the own public IP', t => {
 });
 
 // ── 15/13. publish: a build that fails with today's post quarantines it and alerts ─────────
-function runPublish(t, env, events) {
+function runPublish(t, env, events, history = []) {
     const sb = sandbox(t);
     if (events) writeLines(path.join(sb.dir, 'logs', 'events.json'), events);
     const today = localDate();
     const blog = path.join(sb.dir, 'blog');
     fs.mkdirSync(path.join(blog, 'src', 'content', 'reports'), { recursive: true });
+    fs.mkdirSync(path.join(blog, 'public'));
+    for (const [day, n] of history) fs.writeFileSync(path.join(blog, 'src', 'content', 'reports', `${day}.md`),
+        `---\ncowrie_connections: ${n}\nsuricata_alerts: 90000\n---\n`);
     const post = path.join(blog, 'src', 'content', 'reports', `${today}.md`);
     const r = sb.run('bash', [sb.script('honeypot-publish.sh')], {
         BLOG_DIR: blog, REPORT_DATE: today, LOG: path.join(sb.dir, 'publish.log'),
@@ -348,11 +351,24 @@ test('29: publish leaves the own public IP out of the post', t => {
     const day = ago().slice(0, 10);   // honeyai-stats.py filters by the UTC date of the events
     const { sb, r } = runPublish(t, {
         REPORT_DATE: day, STUB_VERCEL_FAIL_IF: '', OWN_IP: '203.0.113.7', HONEYAI_STATS_SCRIPT: path.join(__dirname, '..', 'honeyai-stats.py')
-    }, [...ev(50, { ip: '203.0.113.7', protocol: 'ssh' }), ...ev(5, { ip: '1.2.3.11', protocol: 'ssh' })]);
+    }, [...ev(50, { ip: '203.0.113.7', protocol: 'ssh' }), ...ev(12, { ip: '1.2.3.11', protocol: 'ssh' })]);
     assert.strictEqual(r.status, 0, r.stderr);
     const post = fs.readFileSync(path.join(sb.dir, 'blog', 'src', 'content', 'reports', `${day}.md`), 'utf8');
     assert.match(post, /^top_ips: \["1\.2\.3\.11"\]$/m);
     assert.doesNotMatch(post, /203\.0\.113\.7/);
+    const feed = JSON.parse(fs.readFileSync(path.join(sb.dir, 'blog', 'public', 'ioc-data.json'), 'utf8'));
+    assert.strictEqual(feed.generated, day);
+    assert.deepStrictEqual(feed.indicators.map(i => i.value), ['1.2.3.11']);
+});
+
+test('severity compares with the median of earlier reports and leaves Suricata alerts out', t => {
+    const day = ago().slice(0, 10);
+    const history = [2, 3, 4].map(d => [ago(d * 86400).slice(0, 10), 10]);
+    const { sb, r } = runPublish(t, {
+        REPORT_DATE: day, STUB_VERCEL_FAIL_IF: '', HONEYAI_STATS_SCRIPT: path.join(__dirname, '..', 'honeyai-stats.py')
+    }, ev(30, { ip: '1.2.3.11', protocol: 'ssh' }), history);
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.match(fs.readFileSync(path.join(sb.dir, 'blog', 'src', 'content', 'reports', `${day}.md`), 'utf8'), /^severity: critical$/m);
 });
 
 // ── 15/24. blog-ai: quarantine, API key out of argv, canary user-agent cleaned ─────────────
@@ -466,13 +482,18 @@ test('12: country stats top_isps leaves out snmp/portscan, keeps proxied events'
     writeLines(evFile, [
         ...ev(500, { ip: '1.2.3.10', protocol: 'snmp' }),
         ...ev(20, { ip: '1.2.3.11', protocol: 'ssh' }),
-        ...ev(5, { ip: '1.2.3.13', protocol: 'http', via_proxy: true })
+        ...ev(5, { ip: '1.2.3.13', protocol: 'http', via_proxy: true }),
+        JSON.stringify({ timestamp: ago(2 * 86400), ip: '1.2.3.10', protocol: 'snmp' })
     ]);
     const geo = isp => ({ country: 'X', cc: 'XX', city: '', isp, org: '', as: '' });
     fs.writeFileSync(path.join(sb.dir, 'logs', '.geo-cache.json'), JSON.stringify({
         '1.2.3.10': geo('Spoofed ISP'), '1.2.3.11': geo('Attacker ISP'), '1.2.3.13': geo('Proxy ISP') }));
     const out = path.join(sb.dir, 'country-stats.json');
-    const r = sb.run('bash', [sb.script('generate-country-stats.sh'), evFile, out]);
+    const run = env => sb.run('bash', [sb.script('generate-country-stats.sh'), evFile, out], env);
+    let r = run({});   // default window: full days up to yesterday, so events two days old count and today's do not
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.strictEqual(JSON.parse(fs.readFileSync(out, 'utf8')).summary.total_unique_ips, 1);
+    r = run({ LAST_DAY: ago(0).slice(0, 10) });
     assert.strictEqual(r.status, 0, r.stderr);
     assert.deepStrictEqual(JSON.parse(fs.readFileSync(out, 'utf8')).top_isps,
         [{ isp: 'Attacker ISP', hits: 20 }, { isp: 'Proxy ISP', hits: 5 }]);

@@ -2,7 +2,8 @@
 # ─── HoneyAI Stats Generator ──────────────────────────────────────────────────
 # Processes events.json → geolocates IPs → generates comprehensive stats JSON
 # Run: ./generate-country-stats.sh [events.json] [output.json]
-# Part of the honeypot-publish.sh pipeline (daily at 22:00)
+# Covers the WINDOW_DAYS (30) full UTC days up to LAST_DAY (yesterday). GEO_CACHE_FILE: geolocation cache.
+# Part of the honeypot-publish.sh pipeline
 
 set -euo pipefail
 
@@ -11,41 +12,49 @@ OUTPUT_FILE="${2:-/mnt/ssd/www/honeypot-blog/src/data/country-stats.json}"
 export EVENTS_FILE OUTPUT_FILE   # python heredoc reads them from env, not argv
 
 # Check events file exists
-if [[ ! -f "$EVENTS_FILE" ]]; then
+if [[ ! -r "$EVENTS_FILE" ]]; then   # may be a pipe
     echo "ERROR: Events file not found: $EVENTS_FILE"
     exit 1
 fi
 
-echo "📊 Generating comprehensive stats from $(wc -l < "$EVENTS_FILE") events..."
+echo "📊 Generating comprehensive stats..."
 
 python3 << 'PYTHON_SCRIPT'
 import json, sys, os, time
 from collections import Counter, defaultdict
-from datetime import datetime
-import urllib.request
+from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
+import ipaddress, urllib.request
 
 EVENTS_FILE = os.environ.get("EVENTS_FILE", sys.argv[1] if len(sys.argv) > 1 else "/opt/honeyai/logs/events.json")
 OUTPUT_FILE = os.environ.get("OUTPUT_FILE", sys.argv[2] if len(sys.argv) > 2 else "/mnt/ssd/www/honeypot-blog/src/data/country-stats.json")
 
 # ─── Load events ─────────────────────────────────────────────────────────────
-events = []
-with open(EVENTS_FILE) as f:
-    for line in f:
-        line = line.strip().rstrip(',')
-        if line.startswith('{'):
-            try:
-                events.append(json.loads(line))
-            except:
-                pass
+LAST_DAY = os.environ.get('LAST_DAY') or (datetime.now(timezone.utc) - timedelta(days=1)).strftime('%Y-%m-%d')
+FIRST_DAY = (date.fromisoformat(LAST_DAY) - timedelta(days=int(os.environ.get('WINDOW_DAYS', '30')) - 1)).isoformat()
 
-print(f"  Loaded {len(events)} events")
+@lru_cache(maxsize=None)
+def is_public(ip):
+    try:
+        return ipaddress.ip_address(ip).is_global
+    except ValueError:
+        return False
+
+# Only full days, only public addresses, only the fields used below (the log is hundreds of MB)
+events = []
+with open(EVENTS_FILE, encoding='utf-8', errors='ignore') as f:
+    for line in f:
+        try:
+            e = json.loads(line)
+            ip, ts = e['ip'], e['timestamp']
+            if FIRST_DAY <= ts[:10] <= LAST_DAY and is_public(ip):
+                events.append({'ip': ip, 'timestamp': ts, 'protocol': str(e.get('protocol') or 'unknown'), 'via_proxy': e.get('via_proxy')})
+        except (ValueError, KeyError, TypeError, RecursionError):
+            pass
+
+print(f"  Loaded {len(events)} events ({FIRST_DAY} to {LAST_DAY})")
 
 # ─── Extract unique IPs ─────────────────────────────────────────────────────
-PRIVATE_PREFIXES = ('192.168.', '172.16.', '172.17.', '172.18.', '172.19.',
-                    '172.20.', '172.21.', '172.22.', '172.23.', '172.24.',
-                    '172.25.', '172.26.', '172.27.', '172.28.', '172.29.',
-                    '172.30.', '172.31.', '10.', '127.')
-
 all_ips = set()
 ip_hits = Counter()
 ip_protocols = defaultdict(set)
@@ -64,8 +73,6 @@ for e in events:
     ts = e.get('timestamp', '')
     day = ts[:10] if ts else ''
     
-    if not ip or ip.startswith(PRIVATE_PREFIXES):
-        continue
     
     all_ips.add(ip)
     ip_hits[ip] += 1
@@ -86,7 +93,7 @@ print(f"  Unique public IPs: {len(all_ips)}")
 ip_geo = {}  # ip → {country, countryCode, city, org, isp, as}
 all_list = list(all_ips)
 
-GEO_CACHE_FILE = os.path.join(os.path.dirname(EVENTS_FILE), '.geo-cache.json')
+GEO_CACHE_FILE = os.environ.get('GEO_CACHE_FILE') or os.path.join(os.path.dirname(EVENTS_FILE), '.geo-cache.json')
 if os.path.exists(GEO_CACHE_FILE):
     try:
         with open(GEO_CACHE_FILE) as f:
@@ -102,10 +109,15 @@ print(f"  Need to geolocate {len(uncached)} new IPs...")
 for i in range(0, len(uncached), 100):
     batch = uncached[i:i+100]
     payload = json.dumps([{'query': ip, 'fields': 'query,country,countryCode,city,isp,org,as'} for ip in batch]).encode()
-    try:
-        req = urllib.request.Request('http://ip-api.com/batch', data=payload, headers={'Content-Type': 'application/json'})
-        resp = urllib.request.urlopen(req, timeout=15)
-        results = json.loads(resp.read())
+    # Limit: 15 batches per minute; past it the answer is 429 and the whole batch was lost
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request('http://ip-api.com/batch', data=payload, headers={'Content-Type': 'application/json'})
+            results = json.loads(urllib.request.urlopen(req, timeout=15).read())
+        except Exception as ex:
+            print(f"  Batch {i} error: {ex}")
+            time.sleep(60)
+            continue
         for r in results:
             ip_geo[r['query']] = {
                 'country': r.get('country', 'Unknown'),
@@ -115,11 +127,11 @@ for i in range(0, len(uncached), 100):
                 'org': r.get('org', ''),
                 'as': r.get('as', '')
             }
-    except Exception as ex:
-        print(f"  Batch {i} error: {ex}")
-    # Rate limit: 15 req/min for batch
+        break
+    else:
+        break  # three failures in a row: service down, go on with what is cached
     if i + 100 < len(uncached):
-        time.sleep(1.5)
+        time.sleep(4.5)
 
 # Save cache
 try:
@@ -134,10 +146,14 @@ except:
 # 1. Global country ranking (by hits)
 country_hits = Counter()
 country_ips = Counter()
+unlocated = 0  # no answer from the geolocation service: not a country
 for ip in all_ips:
     geo = ip_geo.get(ip, {})
     cc = geo.get('cc', '??')
     name = geo.get('country', 'Unknown')
+    if cc == '??':
+        unlocated += 1
+        continue
     key = f"{cc}|{name}"
     country_hits[key] += ip_hits[ip]
     country_ips[key] += 1
@@ -165,12 +181,11 @@ for e in events:
     ts = e.get('timestamp', '')
     day = ts[:10] if ts else ''
     
-    if not ip or ip.startswith(PRIVATE_PREFIXES) or not day:
-        continue
     
     geo = ip_geo.get(ip, {})
     cc = geo.get('cc', '??')
-    daily_country[day][cc] += 1
+    if cc != '??':
+        daily_country[day][cc] += 1
     daily_totals[day] += 1
     daily_protocols[day][proto] += 1
     daily_unique_ips[day].add(ip)
@@ -202,8 +217,6 @@ proto_ips = defaultdict(set)
 for e in events:
     ip = e.get('ip', '')
     proto = e.get('protocol', 'unknown')
-    if not ip or ip.startswith(PRIVATE_PREFIXES):
-        continue
     proto_hits[proto] += 1
     proto_ips[proto].add(ip)
 
@@ -250,8 +263,6 @@ country_proto = defaultdict(lambda: Counter())
 for e in events:
     ip = e.get('ip', '')
     proto = e.get('protocol', 'unknown')
-    if not ip or ip.startswith(PRIVATE_PREFIXES):
-        continue
     geo = ip_geo.get(ip, {})
     cc = geo.get('cc', '??')
     country_proto[cc][proto] += 1
@@ -266,7 +277,7 @@ for cc in top_countries_list:
 isp_hits = Counter()
 for ip in all_ips:
     geo = ip_geo.get(ip, {})
-    isp = geo.get('isp', 'Unknown')
+    isp = geo.get('isp', '')
     if isp and isp_rank_hits[ip]:
         isp_hits[isp] += isp_rank_hits[ip]
 top_isps = [{'isp': isp, 'hits': hits} for isp, hits in isp_hits.most_common(10)]
@@ -278,11 +289,12 @@ avg_daily = round(total_hits / max(total_days, 1))
 
 # ─── Output ──────────────────────────────────────────────────────────────────
 output = {
-    'generated': datetime.utcnow().isoformat() + 'Z',
+    'generated': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
     'summary': {
         'total_events': total_hits,
         'total_unique_ips': len(all_ips),
-        'total_countries': len(set(ip_geo[ip].get('cc', '??') for ip in all_ips if ip in ip_geo)),
+        'total_countries': len({k.split('|', 1)[0] for k in country_hits}),
+        'unlocated_ips': unlocated,
         'total_days': total_days,
         'avg_daily_hits': avg_daily,
         'date_range': {'from': sorted_days[0] if sorted_days else '', 'to': sorted_days[-1] if sorted_days else ''}
@@ -303,7 +315,7 @@ with open(OUTPUT_FILE, 'w') as f:
     json.dump(output, f, indent=2)
 
 print(f"\n✅ Stats written to {OUTPUT_FILE}")
-print(f"   {total_hits} events | {len(all_ips)} IPs | {len(set(ip_geo[ip].get('cc','??') for ip in all_ips if ip in ip_geo))} countries | {total_days} days")
+print(f"   {total_hits} events | {len(all_ips)} IPs | {output['summary']['total_countries']} countries | {total_days} days")
 print(f"   Top: {global_ranking[0]['cc']} {global_ranking[0]['country']} ({global_ranking[0]['pct']}%)" if global_ranking else "")
 
 PYTHON_SCRIPT

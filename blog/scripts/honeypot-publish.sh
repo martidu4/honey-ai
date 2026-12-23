@@ -47,19 +47,24 @@ log "=== HONEYPOT PUBLISH ${REPORT_DATE} ==="
 HONEYAI_JSON_FILE="${HONEYAI_JSON_FILE:-${HONEYAI_DIR}/logs/events.json}"
 HONEYAI_STATS_SCRIPT="${HONEYAI_STATS_SCRIPT:-${HONEYAI_DIR}/honeyai-stats.py}"
 
-if [[ -f "$HONEYAI_JSON_FILE" && -f "$HONEYAI_STATS_SCRIPT" ]]; then
-    log "Parsing HoneyAI events..."
-    # events.json rotates by size: also read every rotated file (suffix = epoch in ms) closed
-    # after the report day began
-    DAY_START_MS=$(( $(date -u -d "$REPORT_DATE" +%s) * 1000 ))
-    EVENT_FILES=()
+# Every event since a day (YYYY-MM-DD). events.json rotates by size: also read every rotated file
+# (suffix = epoch in ms) closed after that day began.
+# Own-IP events never reach the stats; with no OWN_IP the pattern matches nothing
+events_since() {
+    local start_ms f suffix files=()
+    start_ms=$(( $(date -u -d "$1" +%s) * 1000 ))
     for f in "$HONEYAI_JSON_FILE".*; do
         suffix="${f##*.}"
-        [[ "$suffix" =~ ^[0-9]+$ ]] && (( suffix >= DAY_START_MS )) && EVENT_FILES+=("$f")
+        [[ "$suffix" =~ ^[0-9]+$ ]] && (( suffix >= start_ms )) && files+=("$f")
     done
-    EVENT_FILES+=("$HONEYAI_JSON_FILE")
-    # Own-IP events never reach the stats; with no OWN_IP the pattern matches nothing
-    HONEYAI_JSON=$(python3 "$HONEYAI_STATS_SCRIPT" <(cat "${EVENT_FILES[@]}" | grep -avF "\"ip\":\"${OWN_IP:-none}\"") "$REPORT_DATE" 2>/dev/null || echo "{}")
+    cat "${files[@]}" "$HONEYAI_JSON_FILE" | grep -avF "\"ip\":\"${OWN_IP:-none}\""
+}
+
+HONEYAI_JSON="{}"
+if [[ -f "$HONEYAI_JSON_FILE" && -f "$HONEYAI_STATS_SCRIPT" ]]; then
+    log "Parsing HoneyAI events..."
+    HONEYAI_JSON=$(COMEDY_FILE="${COMEDY_FILE:-${BLOG_DIR}/src/data/comedy.json}" \
+        python3 "$HONEYAI_STATS_SCRIPT" <(events_since "$REPORT_DATE") "$REPORT_DATE" 2>/dev/null || echo "{}")
     
     get_val() {
         echo "$HONEYAI_JSON" | python3 -c "import sys, json; print(json.load(sys.stdin).get('$1', $2))" 2>/dev/null || echo "$2"
@@ -202,14 +207,15 @@ fi
 # ============================================================
 # 4. DETERMINAR SEVERIDAD
 # ============================================================
-TOTAL_EVENTS=$((COWRIE_CONNECTIONS + OC_EVENTS + SURICATA_ALERTS + MCP_REQUESTS + PORTSCAN_EVENTS))
+# Suricata stays out: it alerts on the same traffic, and until 13-nov-2026 it also counted the LAN's own
+TOTAL_EVENTS=$((COWRIE_CONNECTIONS + OC_EVENTS + MCP_REQUESTS + PORTSCAN_EVENTS))
 
 # Compared with the median of the last 30 reports before this day (same sum of fields):
 # critical >= 2x, high >= 1.25x, low <= 0.5x, medium in between or with no history
 SEVERITY=$(python3 - "$CONTENT_DIR" "$REPORT_DATE" "$TOTAL_EVENTS" << 'SEVEOF' 2>/dev/null || echo medium
 import os, re, statistics, sys
 content_dir, day, total = sys.argv[1], sys.argv[2], int(sys.argv[3])
-keys = ("cowrie_connections", "opencanary_events", "suricata_alerts", "mcp_requests", "portscan_events")
+keys = ("cowrie_connections", "opencanary_events", "mcp_requests", "portscan_events")
 names = sorted(n for n in os.listdir(content_dir) if re.fullmatch(r"\d{4}-\d{2}-\d{2}\.md", n) and n[:10] < day)
 history = []
 for n in names[-30:]:
@@ -262,7 +268,7 @@ SNMP_COMMUNITIES_YAML=$(build_yaml_array "$SNMP_COMMUNITIES_RAW")
 # ============================================================
 log "Generando ${POST_FILE}..."
 
-HUMAN_DATE=$(python3 -c "import datetime, sys; d = datetime.datetime.strptime(sys.argv[1], '%Y-%m-%d'); months = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre']; print(f'{d.day} de {months[d.month-1]} de {d.year}')" "$REPORT_DATE" 2>/dev/null || date -d "$REPORT_DATE" '+%-d de %B de %Y' 2>/dev/null || echo "$REPORT_DATE")
+HUMAN_DATE=$(LC_ALL=C date -u -d "$REPORT_DATE" '+%-d %B %Y')
 
 cat > "$POST_FILE" << MDEOF
 ---
@@ -313,51 +319,32 @@ prompt_injection_blocked: ${PROMPT_INJECTION_BLOCKED}
 identity_leak_blocked: ${IDENTITY_LEAK_BLOCKED}
 ---
 
-Automated report for ${HUMAN_DATE} (UTC day). Recorded **${COWRIE_CONNECTIONS}** SSH events and **${OC_EVENTS}** multi-protocol decoy events on HoneyAI. **${UNIQUE_IPS}** unique IPs were seen across all protocols.
-${ABUSE_REPORTED} reports were sent automatically to the AbuseIPDB community database.
-
-## SSH Activity (HoneyAI)
-
-The SSH service logged **${COWRIE_LOGINS}** authentication attempts. SSH events came from **${COWRIE_IPS}** unique IPs.
-The honeypot accepts any password, so an accepted login does not mean a password was guessed.
-Attackers sent **${COWRIE_COMMANDS}** commands to the simulated system.
-Password attempts (all services) not matched against the password dictionary, and therefore not listed: **${PASSWORDS_UNIDENTIFIED}**.
-
-## Multi-Protocol Decoys (HoneyAI)
-
-Detected **${OC_EVENTS}** events across services including FTP, Telnet, SMTP, MySQL, Redis, Git, VNC, and RDP
-from **${OC_IPS}** distinct IPs. All events are access attempts against simulated production services.
-
-## HTTP Web Service (HoneyAI)
-
-The web service received **${GALAH_REQUESTS}** HTTP requests from **${GALAH_IPS}** unique IPs.
-
-## MCP Agent Trap
-
-The MCP decoy server received **${MCP_REQUESTS}** requests from **${MCP_IPS}** unique IPs.
-
-## MSSQL / SNMP Honeypots
-
-The MSSQL decoy received **${MSSQL_EVENTS}** authentication events from **${MSSQL_IPS}** IPs.
-The SNMP trap received **${SNMP_EVENTS}** queries from **${SNMP_IPS}** IPs probing community strings and OIDs.
-
-## Portscan Detection
-
-Detected **${PORTSCAN_EVENTS}** incoming port scan events from **${PORTSCAN_IPS}** unique IPs.
-
-## AI Defense Stats
-
-Blocked **${PROMPT_INJECTION_BLOCKED}** prompt injection attempts and **${IDENTITY_LEAK_BLOCKED}** identity leak attempts.
-
-## Active Defense (Operation Spine)
-
-Reverse port scans against attacker IPs found open ports on **${BACKFIRE_IPS}** hosts (**${BACKFIRE_SCANS}** scan results).
-
-## Network IDS (Suricata)
-
-The network intrusion detection system generated **${SURICATA_ALERTS}** alerts from **${SURICATA_IPS}** unique source IPs.
-Suricata monitors all traffic on the primary network interface using Emerging Threats + AlienVault OTX rulesets.
+Automated report for ${HUMAN_DATE} (UTC day). **${UNIQUE_IPS}** unique IPs were seen across all protocols.
 MDEOF
+
+# A section only when there is something to tell: "0 events from 0 IPs" says nothing
+section() {  # count, title, text
+    (( $1 > 0 )) || return 0
+    printf '\n## %s\n\n%s\n' "$2" "$3" >> "$POST_FILE"
+}
+SSH_TEXT="**${COWRIE_CONNECTIONS}** SSH events, **${COWRIE_LOGINS}** of them authentication attempts, from **${COWRIE_IPS}** unique IPs.
+The honeypot accepts any password, so an accepted login does not mean a password was guessed."
+(( COWRIE_COMMANDS > 0 )) && SSH_TEXT+="
+Attackers sent **${COWRIE_COMMANDS}** commands to the simulated system."
+(( PASSWORDS_UNIDENTIFIED > 0 )) && SSH_TEXT+="
+Password attempts (all services) not matched against the password dictionary, and therefore not listed: **${PASSWORDS_UNIDENTIFIED}**."
+section "$COWRIE_CONNECTIONS" "SSH Activity (HoneyAI)" "$SSH_TEXT"
+section "$OC_EVENTS" "Multi-Protocol Decoys (HoneyAI)" "**${OC_EVENTS}** events from **${OC_IPS}** distinct IPs on the simulated FTP, Telnet, SMTP, MySQL, MSSQL, Redis, Git, VNC, RDP, SNMP and MCP services."
+section "$GALAH_REQUESTS" "HTTP Web Service (HoneyAI)" "The web service received **${GALAH_REQUESTS}** HTTP requests from **${GALAH_IPS}** unique IPs."
+section "$MCP_REQUESTS" "MCP Agent Trap" "The MCP decoy server received **${MCP_REQUESTS}** requests from **${MCP_IPS}** unique IPs."
+section "$MSSQL_EVENTS" "MSSQL Honeypot" "The MSSQL decoy received **${MSSQL_EVENTS}** authentication events from **${MSSQL_IPS}** IPs."
+section "$SNMP_EVENTS" "SNMP Honeypot" "The SNMP trap received **${SNMP_EVENTS}** queries from **${SNMP_IPS}** IPs probing community strings and OIDs."
+section "$PORTSCAN_EVENTS" "Portscan Detection" "Detected **${PORTSCAN_EVENTS}** incoming port scan events from **${PORTSCAN_IPS}** unique IPs."
+section "$((PROMPT_INJECTION_BLOCKED + IDENTITY_LEAK_BLOCKED))" "AI Defense Stats" "Blocked **${PROMPT_INJECTION_BLOCKED}** prompt injection attempts and **${IDENTITY_LEAK_BLOCKED}** identity leak attempts."
+section "$BACKFIRE_SCANS" "Active Defense (Operation Spine)" "Reverse port scans against attacker IPs found open ports on **${BACKFIRE_IPS}** hosts (**${BACKFIRE_SCANS}** scan results)."
+section "$SURICATA_ALERTS" "Network IDS (Suricata)" "The network intrusion detection system generated **${SURICATA_ALERTS}** alerts from **${SURICATA_IPS}** unique source IPs.
+Suricata monitors all traffic on the primary network interface using Emerging Threats + AlienVault OTX rulesets."
+section "$ABUSE_REPORTED" "Community Reporting" "**${ABUSE_REPORTED}** reports were sent automatically to the AbuseIPDB community database."
 
 log "Post generado OK: ${POST_FILE}"
 
@@ -365,17 +352,15 @@ log "Post generado OK: ${POST_FILE}"
 # 7. GENERATE COUNTRY STATS (geolocation data for /stats page)
 # ============================================================
 COUNTRY_STATS_SCRIPT="${COUNTRY_STATS_SCRIPT:-${SCRIPTS_DIR}/generate-country-stats.sh}"
-# The script keeps its geo cache (.geo-cache.json) next to the events file, so the export goes to
-# logs/ and not to /tmp (tmpfs: the cache was lost on every reboot). The container can write in
-# logs/, so a symlink planted as the cache is not followed.
+# The geo cache stays in logs/ and not in /tmp (tmpfs: lost on every reboot). The container can write
+# in logs/, so a symlink planted as the cache is not followed.
 GEO_CACHE="$(dirname "$HONEYAI_JSON_FILE")/.geo-cache.json"
 if [[ -f "$COUNTRY_STATS_SCRIPT" && -f "$HONEYAI_JSON_FILE" && ! -L "$GEO_CACHE" ]]; then
     log "Generating country stats..."
-    # Export events from Docker container first
-    EVENTS_EXPORT=$(mktemp "$(dirname "$HONEYAI_JSON_FILE")/.events-export.XXXXXX")
-    docker exec honeyai cat /app/logs/events.json > "$EVENTS_EXPORT" 2>/dev/null || cp "$HONEYAI_JSON_FILE" "$EVENTS_EXPORT"
-    bash "$COUNTRY_STATS_SCRIPT" "$EVENTS_EXPORT" "${BLOG_DIR}/src/data/country-stats.json" >> "$LOG" 2>&1 || log "WARNING: country stats failed (non-blocking)"
-    rm -f "$EVENTS_EXPORT"
+    # The 30 days up to the report day, rotated files included (one file alone starts from 0 at each rotation)
+    LAST_DAY="$REPORT_DATE" WINDOW_DAYS=30 GEO_CACHE_FILE="$GEO_CACHE" \
+        bash "$COUNTRY_STATS_SCRIPT" <(events_since "$(date -u -d "$REPORT_DATE -29 days" +%F)") \
+        "${BLOG_DIR}/src/data/country-stats.json" >> "$LOG" 2>&1 || log "WARNING: country stats failed (non-blocking)"
 else
     log "Skipping country stats (script or events not found)"
 fi
@@ -383,43 +368,68 @@ fi
 # ============================================================
 # 7b. IoC FEED (read by api/v1/ioc.js from public/ioc-data.json)
 # ============================================================
-IOC_SOURCE="${IOC_SOURCE:-/var/www/dashboard/ioc.json}"
+# Built from the report day, complete. It used to be a copy of the dashboard's "today", empty at 03:10
 OPSEC_TERMS_FILE="${OPSEC_TERMS_FILE:-$(dirname "$HONEYAI_STATS_SCRIPT")/.opsec-terms}"
-python3 - "$IOC_SOURCE" "${BLOG_DIR}/public/ioc-data.json" "$OPSEC_TERMS_FILE" "$OWN_IP" << 'IOCEOF' >> "$LOG" 2>&1 || log "WARNING: IoC feed not copied (non-blocking)"
-# Published only if fresh, valid, and with no private address nor internal term in it
-import ipaddress, json, os, re, shutil, sys, time
-src, dst, terms_file, own = sys.argv[1:5]
+python3 - <(printf '%s' "$HONEYAI_JSON") "${BLOG_DIR}/public/ioc-data.json" "$OPSEC_TERMS_FILE" "$OWN_IP" "$REPORT_DATE" "$GEO_CACHE" << 'IOCEOF' >> "$LOG" 2>&1 || log "WARNING: IoC feed not updated (non-blocking)"
+# Published only if there is data, and with no private address nor internal term in it
+import ipaddress, json, os, re, sys
+src, dst, terms_file, own, day, geo_file = sys.argv[1:7]
 
 def skip(why):
-    sys.exit(f"IoC feed not copied: {why}")
+    sys.exit(f"IoC feed not updated: {why}")
 
-if not os.path.isfile(src):
-    skip("no source file")
-if time.time() - os.path.getmtime(src) > 48 * 3600:
-    skip("older than 48 h")
-try:
-    data = json.load(open(src, encoding="utf-8"))
-    ok = isinstance(data.get("indicators"), list)
-    text = json.dumps(data, ensure_ascii=False).lower()
-except Exception:
-    ok = False
-if not ok:
-    skip("not a valid feed")
-terms = [t.strip().lower() for t in os.environ.get("OPSEC_FILTER_TERMS", "").split(",")]
+terms = [own] + [t.strip().lower() for t in os.environ.get("OPSEC_FILTER_TERMS", "").split(",")]
 if os.path.isfile(terms_file):
     terms += [l.strip().lower() for l in open(terms_file) if not l.startswith("#")]
-if any(t and t in text for t in terms + [own]):
-    skip("contains an internal term or the own IP")
-for token in re.findall(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])|[0-9a-f]*:[0-9a-f]*:[0-9a-f:]*", text):
-    try:
-        ip = ipaddress.ip_address(token)
-    except ValueError:
-        continue
-    if not ip.is_global:
-        skip("contains a private or reserved address")
-shutil.copyfile(src, dst + ".tmp")
+
+def leaks(value):
+    text = json.dumps(value, ensure_ascii=False).lower()
+    if any(t and t in text for t in terms):
+        return True
+    for token in re.findall(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])|[0-9a-f]*:[0-9a-f]*:[0-9a-f:]*", text):
+        try:
+            if not ipaddress.ip_address(token).is_global:
+                return True
+        except ValueError:
+            pass
+    return False
+
+try:
+    stats = json.load(open(src, encoding="utf-8"))
+except ValueError:
+    stats = {}
+ips = [x for x in stats.get("feed_ips", []) if not leaks(x)]
+if not ips:
+    skip("no indicators for this day")
+try:
+    geo = json.load(open(geo_file, encoding="utf-8"))
+except (OSError, ValueError):
+    geo = {}
+cc = lambda ip: geo.get(ip, {}).get("cc", "??").replace("??", "")
+countries = {}
+for x in ips:
+    if cc(x["ip"]):
+        countries[cc(x["ip"])] = countries.get(cc(x["ip"]), 0) + 1
+data = {
+    "version": "1.1",
+    "generated": day,
+    "stats": {
+        "total_attacks": sum(p["events"] for p in stats.get("protocol_breakdown", [])),
+        "http_probes": stats.get("galah_requests", 0),
+        "unique_ips": stats.get("unique_ips", 0),
+    },
+    "indicators": [{"type": "ipv6" if ":" in x["ip"] else "ipv4", "value": x["ip"], "country": cc(x["ip"]), "events": x["events"]}
+                   for x in ips],
+    "geo_summary": [{"country": c, "count": n} for c, n in sorted(countries.items(), key=lambda x: -x[1])],
+    "cve_detections": [c for c in stats.get("cve_scanner", {}).get("cve_detections", []) if not leaks(c)],
+    "mitre_tactics": stats.get("cve_scanner", {}).get("mitre_tactics", []),
+}
+if leaks(data):
+    skip("contains an internal term, the own IP or a private address")
+with open(dst + ".tmp", "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2, ensure_ascii=False)
 os.replace(dst + ".tmp", dst)
-print(f"IoC feed copied ({len(data['indicators'])} indicators)")
+print(f"IoC feed updated ({len(data['indicators'])} indicators)")
 IOCEOF
 
 # ============================================================
